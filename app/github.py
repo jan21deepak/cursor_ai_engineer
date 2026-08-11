@@ -305,9 +305,21 @@ class GitHubClient:
         webhook_url: str,
         secret: str,
     ) -> dict:
-        """Install or update an issues webhook pointing at forge's public URL."""
+        """Install or update an issues webhook pointing at forge's public URL.
+
+        Only matches hooks whose config URL equals forge's webhook URL. Never
+        rewrites another service's ``*/webhook`` hook (that would steal events
+        and rotate their secret). Requires a real shared secret — never the
+        placeholder ``unset``.
+        """
         if not self.token:
             raise RuntimeError("GitHub token is not configured")
+        secret = (secret or "").strip()
+        if not secret:
+            raise RuntimeError(
+                "GitHub webhook secret is not configured; refuse to install "
+                "an issues webhook without a shared HMAC secret"
+            )
         webhook_url = (webhook_url or "").rstrip("/")
         if not webhook_url.endswith("/webhook"):
             webhook_url = f"{webhook_url}/webhook"
@@ -320,18 +332,12 @@ class GitHubClient:
             listed.raise_for_status()
             hooks = listed.json() or []
             existing = None
-            fallback = None
             for hook in hooks:
                 cfg = hook.get("config") or {}
                 url = (cfg.get("url") or "").rstrip("/")
-                events = hook.get("events") or []
                 if url == webhook_url:
                     existing = hook
                     break
-                if fallback is None and url.endswith("/webhook") and "issues" in events:
-                    fallback = hook
-            if existing is None:
-                existing = fallback
 
             payload = {
                 "name": "web",
@@ -340,7 +346,7 @@ class GitHubClient:
                 "config": {
                     "url": webhook_url,
                     "content_type": "json",
-                    "secret": secret or "unset",
+                    "secret": secret,
                     "insecure_ssl": "0",
                 },
             }
