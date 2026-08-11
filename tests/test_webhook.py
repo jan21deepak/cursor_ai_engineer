@@ -2,7 +2,16 @@ import hashlib
 import hmac
 import json
 
-from app.github import IssueEvent, parse_issue_event, should_trigger, verify_signature
+import httpx
+import pytest
+import respx
+
+from app.github import (
+    GitHubClient,
+    parse_issue_event,
+    should_trigger,
+    verify_signature,
+)
 
 SECRET = "test-secret"
 
@@ -125,4 +134,117 @@ class TestWebhookEndpoint:
         resp = self.post(client, {"action": "opened", "issue": {}, "repository": {}})
         assert resp.status_code == 422
 
+
+class TestEnsureIssuesWebhook:
+    """Regression: forge must never hijack another service's /webhook hook."""
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_creates_new_hook_when_only_unrelated_webhook_exists(self):
+        forge_url = "https://tunnel.example/webhook"
+        other_url = "https://ci.example.com/webhook"
+        list_route = respx.get("https://api.github.com/repos/acme/demo/hooks").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 111,
+                        "events": ["issues", "push"],
+                        "config": {"url": other_url, "secret": "other-secret"},
+                    }
+                ],
+            )
+        )
+        create_route = respx.post("https://api.github.com/repos/acme/demo/hooks").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 222,
+                    "events": ["issues"],
+                    "config": {"url": forge_url},
+                },
+            )
+        )
+        patch_route = respx.patch(
+            url__regex=r"https://api\.github\.com/repos/acme/demo/hooks/\d+"
+        ).mock(return_value=httpx.Response(200, json={"id": 111}))
+
+        client = GitHubClient(token="ghp_test")
+        result = await client.ensure_issues_webhook(
+            "acme/demo",
+            webhook_url=forge_url,
+            secret="forge-secret",
+        )
+
+        assert result["action"] == "created"
+        assert result["hook"]["id"] == 222
+        assert list_route.called
+        assert create_route.called
+        assert not patch_route.called
+        created = json.loads(create_route.calls.last.request.content.decode())
+        assert created["config"]["url"] == forge_url
+        assert created["config"]["secret"] == "forge-secret"
+        assert created["events"] == ["issues"]
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_updates_only_exact_forge_webhook_url(self):
+        forge_url = "https://tunnel.example/webhook"
+        respx.get("https://api.github.com/repos/acme/demo/hooks").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 111,
+                        "events": ["issues"],
+                        "config": {"url": "https://ci.example.com/webhook"},
+                    },
+                    {
+                        "id": 333,
+                        "events": ["issues"],
+                        "config": {"url": forge_url},
+                    },
+                ],
+            )
+        )
+        patch_route = respx.patch(
+            "https://api.github.com/repos/acme/demo/hooks/333"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={"id": 333, "config": {"url": forge_url}},
+            )
+        )
+        create_route = respx.post("https://api.github.com/repos/acme/demo/hooks").mock(
+            return_value=httpx.Response(201, json={"id": 999})
+        )
+
+        client = GitHubClient(token="ghp_test")
+        result = await client.ensure_issues_webhook(
+            "acme/demo",
+            webhook_url="https://tunnel.example",
+            secret="forge-secret",
+        )
+
+        assert result["action"] == "updated"
+        assert patch_route.called
+        assert not create_route.called
+        updated = json.loads(patch_route.calls.last.request.content.decode())
+        assert updated["config"]["secret"] == "forge-secret"
+
+    @pytest.mark.asyncio
+    async def test_refuses_empty_webhook_secret(self):
+        client = GitHubClient(token="ghp_test")
+        with pytest.raises(RuntimeError, match="webhook secret"):
+            await client.ensure_issues_webhook(
+                "acme/demo",
+                webhook_url="https://tunnel.example/webhook",
+                secret="",
+            )
+        with pytest.raises(RuntimeError, match="webhook secret"):
+            await client.ensure_issues_webhook(
+                "acme/demo",
+                webhook_url="https://tunnel.example/webhook",
+                secret="   ",
+            )
 
