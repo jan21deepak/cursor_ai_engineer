@@ -2,7 +2,9 @@ import hashlib
 import hmac
 import json
 
+from app.database import db_session
 from app.github import IssueEvent, parse_issue_event, should_trigger, verify_signature
+from app.models import Repository, Task, TaskStatus
 
 SECRET = "test-secret"
 
@@ -28,6 +30,16 @@ def issue_payload(action="opened", labels=("Cursor-complete",), label_added=None
     if label_added:
         payload["label"] = {"name": label_added}
     return payload
+
+
+def register_repo():
+    with db_session() as session:
+        session.add(
+            Repository(
+                full_name="jan21deepak/superset",
+                url="https://github.com/jan21deepak/superset",
+            )
+        )
 
 
 class TestSignature:
@@ -105,24 +117,100 @@ class TestWebhookEndpoint:
         assert "ignored" in resp.json()["detail"]
 
     def test_issue_without_trigger_label_ignored(self, client):
+        register_repo()
         resp = self.post(client, issue_payload(labels=()))
         assert resp.status_code == 200
         assert "ignored" in resp.json()["detail"]
 
-    def test_issue_with_label_creates_task(self, client):
+    def test_unregistered_repository_ignored(self, client):
+        resp = self.post(client, issue_payload())
+        assert resp.status_code == 200
+        assert "not registered" in resp.json()["detail"]
+        with db_session() as session:
+            assert session.query(Task).count() == 0
+
+    def test_issue_without_cursor_key_does_not_poison_queue(self, client):
+        register_repo()
+        resp = self.post(client, issue_payload())
+        assert resp.status_code == 503
+        assert "not configured" in resp.json()["detail"]
+        with db_session() as session:
+            assert session.query(Task).count() == 0
+
+    def test_issue_with_label_creates_task(self, client, monkeypatch):
+        register_repo()
+
+        async def fake_create_agent(self, *args, **kwargs):
+            return {"agent_id": "agent-1", "run_id": "run-1"}
+
+        monkeypatch.setenv("CURSOR_API_KEY", "crsr_test")
+        from app.config import get_settings
+
+        get_settings.cache_clear()
+        monkeypatch.setattr(
+            "app.cursor_client.CursorClient.create_agent", fake_create_agent
+        )
+
         resp = self.post(client, issue_payload())
         assert resp.status_code == 202
-        assert "task_id" in resp.json()
+        body = resp.json()
+        assert "task_id" in body
+        assert body["agent_id"] == "agent-1"
 
-    def test_duplicate_issue_not_recreated(self, client):
+    def test_duplicate_issue_not_recreated(self, client, monkeypatch):
+        register_repo()
+
+        async def fake_create_agent(self, *args, **kwargs):
+            return {"agent_id": "agent-1", "run_id": "run-1"}
+
+        monkeypatch.setenv("CURSOR_API_KEY", "crsr_test")
+        from app.config import get_settings
+
+        get_settings.cache_clear()
+        monkeypatch.setattr(
+            "app.cursor_client.CursorClient.create_agent", fake_create_agent
+        )
+
         first = self.post(client, issue_payload())
         assert first.status_code == 202
         second = self.post(client, issue_payload())
         assert second.status_code == 200
         assert "duplicate" in second.json()["detail"]
 
+    def test_queued_without_agent_can_retry(self, client, monkeypatch):
+        register_repo()
+        with db_session() as session:
+            session.add(
+                Task(
+                    repository="jan21deepak/superset",
+                    repository_url="https://github.com/jan21deepak/superset",
+                    issue_number=42,
+                    issue_title="stale",
+                    status=TaskStatus.QUEUED,
+                    cursor_agent_id=None,
+                )
+            )
+
+        async def fake_create_agent(self, *args, **kwargs):
+            return {"agent_id": "agent-retry", "run_id": "run-retry"}
+
+        monkeypatch.setenv("CURSOR_API_KEY", "crsr_test")
+        from app.config import get_settings
+
+        get_settings.cache_clear()
+        monkeypatch.setattr(
+            "app.cursor_client.CursorClient.create_agent", fake_create_agent
+        )
+
+        resp = self.post(client, issue_payload())
+        assert resp.status_code == 202
+        assert resp.json()["agent_id"] == "agent-retry"
+        with db_session() as session:
+            tasks = session.query(Task).filter(Task.issue_number == 42).all()
+            assert len(tasks) == 1
+            assert tasks[0].status == TaskStatus.RUNNING
+            assert tasks[0].cursor_agent_id == "agent-retry"
+
     def test_malformed_payload_422(self, client):
         resp = self.post(client, {"action": "opened", "issue": {}, "repository": {}})
         assert resp.status_code == 422
-
-

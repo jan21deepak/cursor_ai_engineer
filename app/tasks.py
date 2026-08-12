@@ -33,6 +33,21 @@ async def create_and_dispatch_task(
 
     Returns ``{"task_id": int, "agent_id": str | None, "run_id": str | None, "status": str}``.
     """
+    cursor = CursorClient()
+    if not cursor.configured:
+        log_event(
+            logger,
+            logging.WARNING,
+            "cursor.not_configured",
+            repo=repository,
+            issue=issue_number,
+        )
+        raise TaskCreateError(
+            "Cursor API key is not configured",
+            status_code=503,
+        )
+
+    task_id: int | None = None
     with db_session() as session:
         existing = (
             session.query(Task)
@@ -44,24 +59,36 @@ async def create_and_dispatch_task(
             .first()
         )
         if existing:
-            raise TaskCreateError(
-                "duplicate: task already exists",
-                status_code=200,
-                task_id=existing.id,
-            )
+            # QUEUED rows with no agent were never dispatched (crash between
+            # insert and agent create). Allow retry instead of permanently
+            # blocking the issue behind a fake "duplicate" success.
+            if existing.status == TaskStatus.QUEUED and not existing.cursor_agent_id:
+                task_id = existing.id
+                existing.issue_title = issue_title
+                existing.issue_body = issue_body or ""
+                existing.labels = json.dumps(labels or [])
+                existing.repository_url = repository_url or existing.repository_url
+                existing.error = None
+            else:
+                raise TaskCreateError(
+                    "duplicate: task already exists",
+                    status_code=200,
+                    task_id=existing.id,
+                )
 
-        task = Task(
-            repository=repository,
-            repository_url=repository_url,
-            issue_number=issue_number,
-            issue_title=issue_title,
-            issue_body=issue_body or "",
-            labels=json.dumps(labels or []),
-            status=TaskStatus.QUEUED,
-        )
-        session.add(task)
-        session.flush()
-        task_id = task.id
+        if task_id is None:
+            task = Task(
+                repository=repository,
+                repository_url=repository_url,
+                issue_number=issue_number,
+                issue_title=issue_title,
+                issue_body=issue_body or "",
+                labels=json.dumps(labels or []),
+                status=TaskStatus.QUEUED,
+            )
+            session.add(task)
+            session.flush()
+            task_id = task.id
 
     log_event(
         logger, logging.INFO, "task.created",
@@ -71,11 +98,6 @@ async def create_and_dispatch_task(
     agent_id = None
     run_id = None
     status = TaskStatus.QUEUED
-    cursor = CursorClient()
-    if not cursor.configured:
-        log_event(logger, logging.WARNING, "cursor.not_configured", task_id=task_id)
-        return {"task_id": task_id, "agent_id": None, "run_id": None, "status": status}
-
     launch = resolve_agent_launch_config(repository=repository, repository_url=repository_url)
     prompt = build_prompt(repository_url, issue_number, issue_title, issue_body or "")
     try:
@@ -96,6 +118,7 @@ async def create_and_dispatch_task(
             db_task.cursor_agent_id = agent_id
             db_task.cursor_run_id = run_id
             db_task.status = TaskStatus.RUNNING
+            db_task.error = None
         status = TaskStatus.RUNNING
         log_event(
             logger, logging.INFO, "cursor.agent_linked",
