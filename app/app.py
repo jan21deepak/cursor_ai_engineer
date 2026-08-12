@@ -211,6 +211,32 @@ async def webhook(request: Request):
                   reason=f"no trigger (label '{settings.trigger_label}' required)")
         return {"detail": "ignored: trigger conditions not met"}
 
+    # Deleting a repository from the dashboard removes the local registration but
+    # leaves the GitHub webhook installed. Refuse to launch agents for repos that
+    # are no longer registered.
+    with db_session() as session:
+        registered = (
+            session.query(Repository)
+            .filter(Repository.full_name == event.repository)
+            .first()
+        )
+        if registered is None:
+            registered = (
+                session.query(Repository)
+                .filter(Repository.full_name.ilike(event.repository))
+                .first()
+            )
+    if registered is None:
+        log_event(
+            logger,
+            logging.INFO,
+            "webhook.ignored",
+            repo=event.repository,
+            issue=event.issue_number,
+            reason="repository not registered",
+        )
+        return {"detail": "ignored: repository not registered"}
+
     try:
         result = await create_and_dispatch_task(
             repository=event.repository,
@@ -366,8 +392,19 @@ async def delete_repository(repo_id: int):
     return {"detail": "removed"}
 
 
-def _persist_synced_issues(full_name: str, repo_url: str, issues: list[dict]) -> int:
-    """Replace the synced issues for a repository with the supplied open issues."""
+def _persist_synced_issues(
+    full_name: str,
+    repo_url: str,
+    issues: list[dict],
+    *,
+    prune_missing: bool = True,
+) -> int:
+    """Upsert open issues for a repository.
+
+    When ``prune_missing`` is True, local rows absent from ``issues`` are deleted.
+    Callers must pass ``prune_missing=False`` for partial/failed listings so a
+    truncated GitHub page (or list error) cannot wipe the rest of the cache.
+    """
     deduped: dict[int, dict] = {}
     for item in issues:
         number = int(item.get("number") or 0)
@@ -377,27 +414,55 @@ def _persist_synced_issues(full_name: str, repo_url: str, issues: list[dict]) ->
 
     now = datetime.now(timezone.utc)
     with db_session() as session:
-        session.query(SyncedIssue).filter(SyncedIssue.repository == full_name).delete()
-        for number, item in sorted(deduped.items(), reverse=True):
+        existing = {
+            row.issue_number: row
+            for row in session.query(SyncedIssue)
+            .filter(SyncedIssue.repository == full_name)
+            .all()
+        }
+        for number, item in deduped.items():
             labels = [lbl.get("name", "") for lbl in item.get("labels") or []]
-            session.add(
-                SyncedIssue(
-                    repository=full_name,
-                    repository_url=repo_url,
-                    issue_number=number,
-                    title=item.get("title") or "",
-                    body=item.get("body") or "",
-                    state="open",
-                    labels=json.dumps(labels),
-                    html_url=item.get("html_url") or "",
-                    synced_at=now,
+            row = existing.pop(number, None)
+            if row is None:
+                session.add(
+                    SyncedIssue(
+                        repository=full_name,
+                        repository_url=repo_url,
+                        issue_number=number,
+                        title=item.get("title") or "",
+                        body=item.get("body") or "",
+                        state="open",
+                        labels=json.dumps(labels),
+                        html_url=item.get("html_url") or "",
+                        synced_at=now,
+                    )
                 )
-            )
+                continue
+            row.repository_url = repo_url
+            row.title = item.get("title") or ""
+            row.body = item.get("body") or ""
+            row.state = "open"
+            row.labels = json.dumps(labels)
+            row.html_url = item.get("html_url") or ""
+            row.synced_at = now
+        if prune_missing:
+            for stale in existing.values():
+                session.delete(stale)
     return len(deduped)
 
 
-def _persist_synced_pulls(full_name: str, repo_url: str, pulls: list[dict]) -> int:
-    """Replace synced open, non-draft PRs for a repository."""
+def _persist_synced_pulls(
+    full_name: str,
+    repo_url: str,
+    pulls: list[dict],
+    *,
+    prune_missing: bool = True,
+) -> int:
+    """Upsert open, non-draft PRs for a repository.
+
+    When ``prune_missing`` is True, local rows absent from ``pulls`` are deleted.
+    Partial listings must pass ``prune_missing=False`` to avoid wiping the cache.
+    """
     deduped: dict[int, dict] = {}
     for item in pulls:
         number = int(item.get("number") or 0)
@@ -409,24 +474,43 @@ def _persist_synced_pulls(full_name: str, repo_url: str, pulls: list[dict]) -> i
 
     now = datetime.now(timezone.utc)
     with db_session() as session:
-        session.query(SyncedPullRequest).filter(SyncedPullRequest.repository == full_name).delete()
-        for number, item in sorted(deduped.items(), reverse=True):
+        existing = {
+            row.pr_number: row
+            for row in session.query(SyncedPullRequest)
+            .filter(SyncedPullRequest.repository == full_name)
+            .all()
+        }
+        for number, item in deduped.items():
             user = item.get("user") or {}
             head = item.get("head") or {}
-            session.add(
-                SyncedPullRequest(
-                    repository=full_name,
-                    repository_url=repo_url,
-                    pr_number=number,
-                    title=item.get("title") or "",
-                    body=item.get("body") or "",
-                    html_url=item.get("html_url") or "",
-                    head_sha=(head.get("sha") or "")[:64],
-                    author=user.get("login") or "",
-                    draft=bool(item.get("draft")),
-                    synced_at=now,
+            row = existing.pop(number, None)
+            if row is None:
+                session.add(
+                    SyncedPullRequest(
+                        repository=full_name,
+                        repository_url=repo_url,
+                        pr_number=number,
+                        title=item.get("title") or "",
+                        body=item.get("body") or "",
+                        html_url=item.get("html_url") or "",
+                        head_sha=(head.get("sha") or "")[:64],
+                        author=user.get("login") or "",
+                        draft=bool(item.get("draft")),
+                        synced_at=now,
+                    )
                 )
-            )
+                continue
+            row.repository_url = repo_url
+            row.title = item.get("title") or ""
+            row.body = item.get("body") or ""
+            row.html_url = item.get("html_url") or ""
+            row.head_sha = (head.get("sha") or "")[:64]
+            row.author = user.get("login") or ""
+            row.draft = bool(item.get("draft"))
+            row.synced_at = now
+        if prune_missing:
+            for stale in existing.values():
+                session.delete(stale)
     return len(deduped)
 
 
@@ -440,13 +524,27 @@ async def _sync_repository_pulls(repo_id: int) -> dict:
 
     github = GitHubClient()
     try:
-        pulls = await github.list_open_pull_requests(full_name)
+        pulls, complete = await github.list_open_pull_requests(full_name)
     except httpx.HTTPError as exc:
         return {"error": f"failed to list pull requests: {exc}", "status": 502}
 
-    synced = _persist_synced_pulls(full_name, repo_url, pulls)
-    log_event(logger, logging.INFO, "pulls.synced", repo=full_name, count=synced)
-    return {"detail": "synced", "repository": full_name, "count": synced}
+    synced = _persist_synced_pulls(
+        full_name, repo_url, pulls, prune_missing=complete
+    )
+    log_event(
+        logger,
+        logging.INFO,
+        "pulls.synced",
+        repo=full_name,
+        count=synced,
+        complete=complete,
+    )
+    return {
+        "detail": "synced",
+        "repository": full_name,
+        "count": synced,
+        "complete": complete,
+    }
 
 
 @app.post("/api/repositories/{repo_id}/sync-issues")
@@ -460,17 +558,27 @@ async def sync_repository_issues(repo_id: int):
 
     github = GitHubClient()
     try:
-        issues = await github.list_open_issues(full_name)
+        issues, complete = await github.list_open_issues(full_name)
     except httpx.HTTPError as exc:
         return JSONResponse(status_code=502, content={"detail": f"failed to list issues: {exc}"})
 
-    synced = _persist_synced_issues(full_name, repo_url, issues)
+    synced = _persist_synced_issues(
+        full_name, repo_url, issues, prune_missing=complete
+    )
     pulls_result = await _sync_repository_pulls(repo_id)
-    log_event(logger, logging.INFO, "issues.synced", repo=full_name, count=synced)
+    log_event(
+        logger,
+        logging.INFO,
+        "issues.synced",
+        repo=full_name,
+        count=synced,
+        complete=complete,
+    )
     return {
         "detail": "synced",
         "repository": full_name,
         "count": synced,
+        "complete": complete,
         "pulls_count": pulls_result.get("count", 0),
     }
 
@@ -494,10 +602,12 @@ async def create_repository_issues(repo_id: int):
                 status_code=422,
                 content={"detail": f"{full_name} is not a fork and has no parent repository"},
             )
-        parent_issues, existing_issues = await asyncio.gather(
+        parent_result, existing_result = await asyncio.gather(
             github.list_open_issues(parent),
             github.list_issues(full_name, state="all"),
         )
+        parent_issues, _parent_complete = parent_result
+        existing_issues, _existing_complete = existing_result
     except httpx.HTTPError as exc:
         return JSONResponse(
             status_code=502,
@@ -562,11 +672,18 @@ async def create_repository_issues(repo_id: int):
 
     # Keep the selection tab current without requiring a second button click.
     # GitHub's issue list lags behind creation, so merge in what we just created.
+    # Never prune on a failed/truncated listing — that used to wipe the cache down
+    # to only the newly created issues.
     try:
-        listed = await github.list_open_issues(full_name)
+        listed, listed_complete = await github.list_open_issues(full_name)
     except httpx.HTTPError:
-        listed = []
-    synced_count = _persist_synced_issues(full_name, repo_url, listed + created_payloads)
+        listed, listed_complete = [], False
+    synced_count = _persist_synced_issues(
+        full_name,
+        repo_url,
+        listed + created_payloads,
+        prune_missing=listed_complete,
+    )
 
     return {
         "detail": "created",
@@ -574,6 +691,7 @@ async def create_repository_issues(repo_id: int):
         "parent": parent,
         "created": created,
         "synced_count": synced_count,
+        "sync_complete": listed_complete,
     }
 
 

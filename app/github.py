@@ -171,10 +171,16 @@ class GitHubClient:
         full_name: str,
         state: str = "open",
         per_page: int = 50,
-        max_pages: int = 5,
-    ) -> list[dict]:
-        """List issues (excluding PRs) for a repository."""
+        max_pages: int = 100,
+    ) -> tuple[list[dict], bool]:
+        """List issues (excluding PRs) for a repository.
+
+        Returns ``(issues, complete)``. ``complete`` is False when the page
+        budget was exhausted while GitHub was still returning full pages, so
+        callers must not treat the list as authoritative for deletions.
+        """
         issues: list[dict] = []
+        complete = True
         async with httpx.AsyncClient(timeout=30) as client:
             for page in range(1, max_pages + 1):
                 resp = await client.get(
@@ -192,11 +198,14 @@ class GitHubClient:
                     issues.append(item)
                 if len(batch) < per_page:
                     break
-        return issues
+            else:
+                # Loop finished without a short/empty page — listing is truncated.
+                complete = False
+        return issues, complete
 
     async def list_open_issues(
-        self, full_name: str, per_page: int = 50, max_pages: int = 5
-    ) -> list[dict]:
+        self, full_name: str, per_page: int = 50, max_pages: int = 100
+    ) -> tuple[list[dict], bool]:
         return await self.list_issues(full_name, "open", per_page, max_pages)
 
     async def create_issue(
@@ -375,10 +384,15 @@ class GitHubClient:
         return {"action": action, "hook": data, "url": webhook_url}
 
     async def list_open_pull_requests(
-        self, full_name: str, per_page: int = 50, max_pages: int = 5
-    ) -> list[dict]:
-        """List open, non-draft pull requests for a repository."""
+        self, full_name: str, per_page: int = 50, max_pages: int = 100
+    ) -> tuple[list[dict], bool]:
+        """List open, non-draft pull requests for a repository.
+
+        Returns ``(pulls, complete)``. ``complete`` is False when the page
+        budget was exhausted on full pages (listing may be truncated).
+        """
         pulls: list[dict] = []
+        complete = True
         async with httpx.AsyncClient(timeout=30) as client:
             for page in range(1, max_pages + 1):
                 resp = await client.get(
@@ -396,7 +410,9 @@ class GitHubClient:
                     pulls.append(item)
                 if len(batch) < per_page:
                     break
-        return pulls
+            else:
+                complete = False
+        return pulls, complete
 
     async def create_pull_request(
         self,
