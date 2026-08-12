@@ -452,7 +452,7 @@ def test_add_issues_imports_five_from_parent_and_syncs(client, monkeypatch):
                     "html_url": f"https://github.com/apache/superset/issues/{number}",
                 }
                 for number in range(101, 107)
-            ]
+            ], True
         if created_count:
             return [
                 {
@@ -467,8 +467,8 @@ def test_add_issues_imports_five_from_parent_and_syncs(client, monkeypatch):
                     "html_url": f"https://github.com/{full_name}/issues/{number + 10}",
                 }
                 for number in range(1, created_count + 1)
-            ]
-        return []
+            ], True
+        return [], True
 
     async def fake_list_issues(
         self, full_name, state="open", per_page=50, max_pages=5
@@ -510,7 +510,7 @@ def test_list_and_assign_pulls_triggers_bugbot(client, monkeypatch):
                 "user": {"login": "cursor-bot"},
                 "head": {"sha": "abc123"},
             }
-        ]
+        ], True
 
     bugbot_calls = []
 
