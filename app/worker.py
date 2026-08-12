@@ -895,7 +895,10 @@ async def refresh_pr_states(github: GitHubClient, tasks: list[Task]) -> int:
             db_task = session.get(Task, task.id)
             db_task.pr_state = state
             db_task.pr_merged_at = merged_at
-            if state == "merged" and db_task.status in TaskStatus.ACTIVE:
+            # Complete queued tasks on merge, but do not interrupt a RUNNING
+            # follow-up / still-executing agent — poll_once will complete those
+            # once the Cursor run reaches a terminal state.
+            if state == "merged" and db_task.status == TaskStatus.QUEUED:
                 db_task.status = TaskStatus.COMPLETED
                 if not db_task.completed_at:
                     db_task.completed_at = datetime.now(timezone.utc)
@@ -912,13 +915,18 @@ async def refresh_pr_states(github: GitHubClient, tasks: list[Task]) -> int:
 
 
 async def finalize_merged_running_tasks() -> int:
-    """Complete any still-active fix tasks whose PR is already known merged."""
+    """Complete still-queued fix tasks whose PR is already known merged.
+
+    RUNNING tasks are left alone so an in-flight follow-up (including after a
+    merge) is not immediately forced back to completed before the new run
+    finishes.
+    """
     updated = 0
     with db_session() as session:
         stuck = (
             session.query(Task)
             .filter(
-                Task.status.in_(TaskStatus.ACTIVE),
+                Task.status == TaskStatus.QUEUED,
                 Task.pr_state == "merged",
             )
             .all()
@@ -1069,9 +1077,6 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
                 ):
                     try:
                         pr_url = await ensure_pull_request_for_task(task, run_data, github)
-                        if pr_url and new_status == TaskStatus.FAILED:
-                            # Branch + PR means the fix landed; recover the task.
-                            new_status = TaskStatus.COMPLETED
                     except Exception as exc:
                         log_event(
                             logger,
@@ -1080,8 +1085,26 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
                             task_id=task.id,
                             error=str(exc),
                         )
-                # Prefer FINISHED semantics; if PR merged on GitHub, complete early.
-                if task.pr_state == "merged":
+                # Never treat a Cursor ERROR/CANCELLED/EXPIRED run as success just
+                # because a branch happened to become a PR (partial / broken work).
+                # Still record the PR URL below when present.
+                #
+                # And never publish "completed" without a PR: that permanently
+                # drops the task out of ACTIVE / recoverable polling, so a
+                # transient GitHub outage would lose the primary deliverable.
+                if new_status == TaskStatus.COMPLETED and not pr_url:
+                    new_status = TaskStatus.RUNNING
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "polling.awaiting_pr",
+                        task_id=task.id,
+                        agent_id=task.cursor_agent_id,
+                        branch=extract_agent_branch(run_data),
+                    )
+                # Prefer FINISHED semantics; if PR merged on GitHub, complete early —
+                # but do not clobber an in-flight follow-up run.
+                if task.pr_state == "merged" and new_status != TaskStatus.RUNNING:
                     new_status = TaskStatus.COMPLETED
                 run_id = run_data.get("id") or task.cursor_run_id
             except Exception as exc:
@@ -1128,6 +1151,22 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
 
             with db_session() as session:
                 db_task = session.get(Task, task.id)
+                # Follow-up may have replaced the run while this poll was in flight.
+                # Do not overwrite the newer run id / status with a stale snapshot.
+                if (
+                    task.cursor_run_id
+                    and db_task.cursor_run_id
+                    and db_task.cursor_run_id != task.cursor_run_id
+                ):
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "polling.stale_run_skipped",
+                        task_id=task.id,
+                        polled_run_id=task.cursor_run_id,
+                        current_run_id=db_task.cursor_run_id,
+                    )
+                    continue
                 old_status = db_task.status
                 db_task.status = new_status
                 if run_id:

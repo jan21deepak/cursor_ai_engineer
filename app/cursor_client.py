@@ -408,14 +408,26 @@ class CursorClient:
             starting_ref=starting_ref,
         )
 
+    def _poll_options(self, *, agent_id: str | None = None, limit: int | None = None) -> dict:
+        """Options for cloud GetRun / ListRuns, including the configured API key.
+
+        Pydantic loads ``CURSOR_API_KEY`` into Settings without exporting it to
+        ``os.environ``, and create/resume already pass ``api_key`` explicitly.
+        Polling must do the same — otherwise GetRun/ListRuns can fail auth when
+        the key is only present in ``.env`` / Settings.
+        """
+        options: dict = {"runtime": "cloud", "apiKey": self.api_key}
+        if agent_id:
+            options["agentId"] = agent_id
+        if limit is not None:
+            options["limit"] = limit
+        return options
+
     def _get_run_sync(self, agent_id: str, run_id: str):
-        return Agent.get_run(
-            run_id,
-            {"runtime": "cloud", "agentId": agent_id, "agent_id": agent_id},
-        )
+        return Agent.get_run(run_id, self._poll_options(agent_id=agent_id))
 
     def _latest_run_sync(self, agent_id: str):
-        result = Agent.list_runs(agent_id, {"runtime": "cloud", "limit": 1})
+        result = Agent.list_runs(agent_id, self._poll_options(limit=1))
         items = getattr(result, "items", None) or []
         return items[0] if items else None
 

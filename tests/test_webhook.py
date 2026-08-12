@@ -41,8 +41,10 @@ class TestSignature:
     def test_missing_signature(self):
         assert not verify_signature(SECRET, b'{"a": 1}', None)
 
-    def test_no_secret_configured_accepts(self):
-        assert verify_signature("", b'{"a": 1}', None)
+    def test_no_secret_configured_rejects(self):
+        """Fail closed: missing secret must not accept unsigned webhooks."""
+        assert not verify_signature("", b'{"a": 1}', None)
+        assert not verify_signature("", b'{"a": 1}', sign(b'{"a": 1}'))
 
 
 class TestParsing:

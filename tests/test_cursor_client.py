@@ -309,15 +309,17 @@ class TestClientSdk:
             git=SimpleNamespace(branches=[branch]),
             created_at=None,
         )
-        monkeypatch.setattr(
-            "app.cursor_client.Agent.get_run",
-            MagicMock(return_value=fake_run),
-        )
+        get_run = MagicMock(return_value=fake_run)
+        monkeypatch.setattr("app.cursor_client.Agent.get_run", get_run)
         client = CursorClient(api_key="crsr_test")
         status, pr, run = await client.get_agent_status("bc-abc", "run-1")
         assert status == TaskStatus.COMPLETED
         assert pr.endswith("/pull/1")
         assert run["result"] == "Done"
+        get_run.assert_called_once_with(
+            "run-1",
+            {"runtime": "cloud", "apiKey": "crsr_test", "agentId": "bc-abc"},
+        )
 
     @pytest.mark.asyncio
     async def test_send_follow_up(self, monkeypatch):

@@ -184,6 +184,133 @@ async def test_failed_task_without_pr_stays_failed(client, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_finished_without_pr_stays_running_for_retry(client, monkeypatch):
+    """FINISHED with no PR must not be marked completed (would stop PR retries)."""
+    task_id = add_task(
+        status=TaskStatus.RUNNING,
+        completed_at=None,
+        duration_seconds=None,
+    )
+    cursor = StubCursor(
+        {
+            "id": "run-abc",
+            "status": "FINISHED",
+            "result": "Pushed branch but could not open PR",
+            "durationMs": 4000,
+            "git": {
+                "branches": [
+                    {"branch": "cursor/fix-without-pr", "prUrl": ""},
+                ]
+            },
+        }
+    )
+
+    class NoPrGitHub(StubGitHub):
+        async def create_pull_request(self, *args, **kwargs):
+            raise httpx.HTTPStatusError(
+                "forbidden",
+                request=httpx.Request("POST", "https://api.github.com"),
+                response=httpx.Response(403, request=httpx.Request("POST", "https://api.github.com")),
+            )
+
+    github = NoPrGitHub()
+    monkeypatch.setattr(worker, "ensure_review_for_pr", _noop)
+    monkeypatch.setattr(worker, "poll_reviews_once", _zero)
+
+    await worker.poll_once(cursor=cursor, github=github)
+
+    with db_session() as session:
+        task = session.get(Task, task_id)
+        assert task.status == TaskStatus.RUNNING
+        assert task.pull_request_url is None
+        assert task.completed_at is None
+    assert not any("Task completed" in body for _, _, body in github.comments)
+
+
+@pytest.mark.asyncio
+async def test_failed_run_with_pr_is_not_promoted_to_completed(client, monkeypatch):
+    """Opening a PR from a FAILED/ERROR run must not rewrite the terminal failure."""
+    task_id = add_task(
+        status=TaskStatus.RUNNING,
+        completed_at=None,
+        duration_seconds=None,
+    )
+    cursor = StubCursor(
+        {
+            "id": "run-abc",
+            "status": "ERROR",
+            "result": "Agent crashed after pushing a partial branch",
+            "durationMs": 3000,
+            "git": {
+                "branches": [
+                    {"branch": "cursor/partial-fix", "prUrl": ""},
+                ]
+            },
+        }
+    )
+    github = StubGitHub()
+    monkeypatch.setattr(worker, "ensure_review_for_pr", _noop)
+    monkeypatch.setattr(worker, "poll_reviews_once", _zero)
+
+    await worker.poll_once(cursor=cursor, github=github)
+
+    with db_session() as session:
+        task = session.get(Task, task_id)
+        assert task.status == TaskStatus.FAILED
+        assert task.pull_request_url == "https://github.com/jan21deepak/omnigent/pull/99"
+    assert not any("Task completed" in body for _, _, body in github.comments)
+
+
+@pytest.mark.asyncio
+async def test_stale_poll_does_not_overwrite_follow_up_run(client, monkeypatch):
+    """If a follow-up replaces the run mid-poll, the worker must not clobber it."""
+    task_id = add_task(
+        status=TaskStatus.RUNNING,
+        cursor_run_id="run-old",
+        completed_at=None,
+        duration_seconds=None,
+    )
+
+    class SlowFinishCursor(StubCursor):
+        async def get_agent_status(self, agent_id, run_id=None):
+            # Simulate follow-up landing while the old run status is in flight.
+            with db_session() as session:
+                task = session.get(Task, task_id)
+                task.cursor_run_id = "run-new"
+                task.status = TaskStatus.RUNNING
+            return (
+                TaskStatus.COMPLETED,
+                "https://github.com/jan21deepak/omnigent/pull/7",
+                {
+                    "id": "run-old",
+                    "status": "FINISHED",
+                    "result": "stale completion",
+                    "durationMs": 1000,
+                    "git": {
+                        "branches": [
+                            {
+                                "branch": "cursor/old",
+                                "prUrl": "https://github.com/jan21deepak/omnigent/pull/7",
+                            }
+                        ]
+                    },
+                },
+            )
+
+    github = StubGitHub()
+    monkeypatch.setattr(worker, "ensure_review_for_pr", _noop)
+    monkeypatch.setattr(worker, "poll_reviews_once", _zero)
+
+    await worker.poll_once(cursor=SlowFinishCursor({}), github=github)
+
+    with db_session() as session:
+        task = session.get(Task, task_id)
+        assert task.cursor_run_id == "run-new"
+        assert task.status == TaskStatus.RUNNING
+    assert not github.comments
+
+
+@pytest.mark.asyncio
 async def test_pr_fallback_opens_pr_when_cursor_only_pushed_branch(client, monkeypatch):
     """When Cursor pushes a branch but cannot open a PR, forge opens it via PAT."""
     task_id = add_task(
