@@ -154,6 +154,16 @@ def ensure_bugbot_review_task(
                 existing.pr_title = pr_title
             if not existing.cursor_agent_id:
                 existing.cursor_agent_id = BUGBOT_AGENT_ID
+            # Re-triggering Bugbot must reopen the row so poll_bugbot_reviews_once
+            # waits for the new BUGBOT_REVIEW instead of treating the PR as done.
+            if existing.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+                existing.status = TaskStatus.RUNNING
+                existing.completed_at = None
+                existing.duration_seconds = None
+                existing.summary = None
+                existing.error = None
+            elif existing.status == TaskStatus.QUEUED:
+                existing.status = TaskStatus.RUNNING
             return existing.id
 
         review = ReviewTask(
