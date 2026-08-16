@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 import httpx
 
@@ -11,6 +12,24 @@ from app.config import get_settings
 from app.logging_conf import log_event
 
 logger = logging.getLogger("app.github")
+
+# Match worker.BUGBOT_REVIEW_MARKER — kept local to avoid an import cycle.
+BUGBOT_REVIEW_MARKER = "BUGBOT_REVIEW"
+# While a ``bugbot run`` has no later BUGBOT_REVIEW, skip re-posting so we do
+# not spam. After this window (or once Bugbot finishes), allow another trigger.
+BUGBOT_IN_FLIGHT_SECONDS = 2 * 60 * 60
+
+
+def _parse_github_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp
 
 
 def verify_signature(secret: str, body: bytes, signature_header: str | None) -> bool:
@@ -121,7 +140,14 @@ class GitHubClient:
         return comments
 
     async def request_bugbot_review(self, repository: str, pr_number: int) -> bool:
-        """Ask Cursor Bugbot to review a PR by commenting ``bugbot run`` (idempotent)."""
+        """Ask Cursor Bugbot to review a PR by commenting ``bugbot run``.
+
+        Idempotent only while a review is still in flight: if the latest
+        ``bugbot run`` has no later ``BUGBOT_REVIEW`` and is younger than
+        ``BUGBOT_IN_FLIGHT_SECONDS``, skip. After Bugbot finishes (or the
+        trigger goes stale), post again so dashboard re-assign and forge
+        retries can recover from a missed/failed first run.
+        """
         if not get_settings().bugbot_trigger_on_pr:
             return False
         try:
@@ -136,17 +162,58 @@ class GitHubClient:
                 error=str(exc),
             )
             return False
+
+        latest_trigger: datetime | None = None
         for comment in existing:
             body = (comment.get("body") or "").strip().lower()
-            if body == "bugbot run" or body.startswith("bugbot run"):
+            if body != "bugbot run" and not body.startswith("bugbot run"):
+                continue
+            stamp = _parse_github_iso(comment.get("created_at"))
+            if stamp is None:
+                # Undated trigger — treat as present but not fresher than known stamps.
+                if latest_trigger is None:
+                    latest_trigger = datetime.min.replace(tzinfo=timezone.utc)
+                continue
+            if latest_trigger is None or stamp > latest_trigger:
+                latest_trigger = stamp
+
+        if latest_trigger is not None:
+            now = datetime.now(timezone.utc)
+            age_seconds = (now - latest_trigger).total_seconds()
+            in_flight = age_seconds < BUGBOT_IN_FLIGHT_SECONDS
+            completed_after_trigger = False
+            if in_flight:
+                try:
+                    reviews = await self.list_pull_request_reviews(repository, pr_number)
+                except httpx.HTTPError as exc:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "github.bugbot_reviews_lookup_failed",
+                        repo=repository,
+                        pr=pr_number,
+                        error=str(exc),
+                    )
+                    reviews = []
+                for item in reviews:
+                    body = item.get("body") or ""
+                    if BUGBOT_REVIEW_MARKER not in body:
+                        continue
+                    submitted = _parse_github_iso(item.get("submitted_at"))
+                    if submitted is None or submitted >= latest_trigger:
+                        completed_after_trigger = True
+                        break
+            if in_flight and not completed_after_trigger:
                 log_event(
                     logger,
                     logging.INFO,
                     "github.bugbot_already_requested",
                     repo=repository,
                     pr=pr_number,
+                    age_seconds=int(age_seconds),
                 )
                 return False
+
         ok = await self.post_issue_comment(repository, pr_number, "bugbot run")
         if ok:
             log_event(
@@ -155,6 +222,7 @@ class GitHubClient:
                 "github.bugbot_requested",
                 repo=repository,
                 pr=pr_number,
+                re_run=latest_trigger is not None,
             )
         return ok
 
