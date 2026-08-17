@@ -352,12 +352,14 @@ def review_runtime_from_github_reviews(
     review_created_at: datetime | None = None,
     *,
     trigger_at: datetime | None = None,
+    require_bugbot_marker: bool = False,
 ) -> float | None:
     """Bugbot / Cursor review duration from GitHub PR review submissions.
 
-    Prefers ``trigger_at`` (``bugbot run`` comment) → first ``BUGBOT_REVIEW``
-    (or any cursor/bugbot review) after that. Falls back to the span of bot
-    review submissions, optionally anchored at ``review_created_at``.
+    Prefers ``trigger_at`` (``bugbot run`` comment) → first matching end review
+    after that. When ``require_bugbot_marker`` is True (Bugbot poll path), only
+    ``BUGBOT_REVIEW`` submissions count as completion evidence — stale cursor
+    bot reviews or pre-trigger Bugbot results must not invent a duration.
     """
     bot_times: list[datetime] = []
     bugbot_times: list[datetime] = []
@@ -374,10 +376,14 @@ def review_runtime_from_github_reviews(
         body = item.get("body") or ""
         if BUGBOT_REVIEW_MARKER in body:
             bugbot_times.append(stamp)
-    if not bot_times:
+    if require_bugbot_marker:
+        ends = sorted(bugbot_times)
+    else:
+        ends = sorted(bugbot_times) if bugbot_times else sorted(bot_times)
+    if not ends and not bot_times:
         return None
-    bot_times.sort()
-    ends = sorted(bugbot_times) if bugbot_times else bot_times
+    if not ends:
+        return None
 
     start = trigger_at or review_created_at
     if start is not None and start.tzinfo is None:
@@ -385,11 +391,21 @@ def review_runtime_from_github_reviews(
 
     if start is not None:
         after = [stamp for stamp in ends if stamp >= start]
-        end = after[0] if after else ends[-1]
-        if start <= end:
-            duration = (end - start).total_seconds()
-            return duration if duration > 0 else None
+        if after:
+            end = after[0]
+            if start <= end:
+                duration = (end - start).total_seconds()
+                return duration if duration > 0 else None
+            return None
+        # No review after the anchor. Bugbot (marker / explicit trigger) must
+        # wait; legacy Cloud-review abandonment may still use the bot span.
+        if require_bugbot_marker or trigger_at is not None:
+            return None
 
+    # Legacy span (no usable post-anchor end): first→last bot activity.
+    if not bot_times:
+        return None
+    bot_times.sort()
     start = bot_times[0]
     end = ends[-1]
     if review_created_at is not None:
@@ -419,7 +435,15 @@ def _bugbot_trigger_at(comments: list[dict]) -> datetime | None:
     return latest
 
 
-def _bugbot_summary(reviews: list[dict]) -> str | None:
+def _bugbot_summary(
+    reviews: list[dict],
+    *,
+    after: datetime | None = None,
+) -> str | None:
+    """Return the latest ``BUGBOT_REVIEW`` body at or after ``after`` (if set)."""
+    if after is not None and after.tzinfo is None:
+        after = after.replace(tzinfo=timezone.utc)
+    chosen: tuple[datetime, str] | None = None
     for item in reviews:
         login = ((item.get("user") or {}).get("login") or "").lower()
         if "cursor" not in login and "bugbot" not in login:
@@ -427,9 +451,18 @@ def _bugbot_summary(reviews: list[dict]) -> str | None:
         body = item.get("body") or ""
         if BUGBOT_REVIEW_MARKER not in body:
             continue
+        stamp = _parse_iso(item.get("submitted_at"))
+        if stamp is None:
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        if after is not None and stamp < after:
+            continue
         text = body.replace(f"<!-- {BUGBOT_REVIEW_MARKER} -->", "").strip()
-        return text[:2000] if text else "Bugbot review completed"
-    return None
+        summary = text[:2000] if text else "Bugbot review completed"
+        if chosen is None or stamp >= chosen[0]:
+            chosen = (stamp, summary)
+    return chosen[1] if chosen else None
 
 
 async def compute_review_runtime(
@@ -524,13 +557,18 @@ async def poll_bugbot_reviews_once(github: GitHubClient | None = None) -> int:
             )
             continue
 
+        # Anchor at the latest ``bugbot run`` (or row creation). Stale
+        # BUGBOT_REVIEW bodies from earlier runs must not complete this row.
         trigger_at = _bugbot_trigger_at(comments) or review.created_at
-        duration = review_runtime_from_github_reviews(
-            reviews, review.created_at, trigger_at=trigger_at
-        )
-        summary = _bugbot_summary(reviews)
-        if duration is None and summary is None:
+        summary = _bugbot_summary(reviews, after=trigger_at)
+        if summary is None:
             continue
+        duration = review_runtime_from_github_reviews(
+            reviews,
+            review.created_at,
+            trigger_at=trigger_at,
+            require_bugbot_marker=True,
+        )
 
         with db_session() as session:
             db_review = session.get(ReviewTask, review.id)
@@ -551,7 +589,17 @@ async def poll_bugbot_reviews_once(github: GitHubClient | None = None) -> int:
                         BUGBOT_REVIEW_MARKER in body
                     ):
                         stamp = _parse_iso(item.get("submitted_at"))
-                        if stamp and (bot_end is None or stamp > bot_end):
+                        if stamp is None:
+                            continue
+                        if stamp.tzinfo is None:
+                            stamp = stamp.replace(tzinfo=timezone.utc)
+                        if trigger_at is not None:
+                            anchor = trigger_at
+                            if anchor.tzinfo is None:
+                                anchor = anchor.replace(tzinfo=timezone.utc)
+                            if stamp < anchor:
+                                continue
+                        if bot_end is None or stamp > bot_end:
                             bot_end = stamp
                 db_review.completed_at = bot_end or datetime.now(timezone.utc)
 
