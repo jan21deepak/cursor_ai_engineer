@@ -125,6 +125,31 @@ class TestExtractPr:
         }
         assert extract_agent_branch(run) == "cursor/fix-project-hover-new-session-5c45"
 
+    def test_extract_branch_prefers_last_cursor_ref_in_prose(self):
+        """Generic fallback must not open a PR from an abandoned earlier branch."""
+        run = {
+            "result": (
+                "Abandoned cursor/issue-12-a1b2 after tests failed. "
+                "Re-did the fix on cursor/issue-12-c3d4 and pushed."
+            )
+        }
+        assert extract_agent_branch(run) == "cursor/issue-12-c3d4"
+
+    def test_extract_branch_ignores_file_path_tokens(self):
+        run = {
+            "result": (
+                "Updated cursor/README and cursor/app/main.py. "
+                "Pushed cursor/fix-readme-typo-9f2a."
+            )
+        }
+        assert extract_agent_branch(run) == "cursor/fix-readme-typo-9f2a"
+
+    def test_extract_branch_ignores_allcaps_path_segment(self):
+        assert (
+            extract_agent_branch({"result": "I looked at cursor/README and made changes"})
+            is None
+        )
+
     def test_run_to_dict_from_sdk_objects(self):
         branch = SimpleNamespace(
             repo_url="github.com/org/repo",

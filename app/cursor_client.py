@@ -144,8 +144,41 @@ def extract_pull_request_url(run_or_agent: dict) -> str | None:
     return None
 
 
+_CURSOR_BRANCH_RE = re.compile(r"\bcursor/[A-Za-z0-9._/-]+\b")
+_BRANCH_LABEL_RE = re.compile(r"\bBranch\s+(cursor/[A-Za-z0-9._/-]+)\b")
+_PULL_NEW_BRANCH_RE = re.compile(
+    r"github\.com/[^/\s]+/[^/\s]+/pull/new/(cursor/[A-Za-z0-9._/-]+)"
+)
+
+
+def _looks_like_agent_branch(name: str) -> bool:
+    """Reject path-like ``cursor/...`` tokens that are files, not git branches.
+
+    Agent summaries often mention repo paths (``cursor/README``, ``cursor/foo.py``)
+    alongside the real branch. Opening a forge PR from a path token would either
+    422 or — worse — attach an older abandoned ``cursor/...`` branch mentioned
+    earlier in the same summary.
+    """
+    if not name.startswith("cursor/"):
+        return False
+    leaf = name.rsplit("/", 1)[-1]
+    if not leaf:
+        return False
+    # File-ish leaf: extension (foo.py, README.md) or ALLCAPS path segment.
+    if "." in leaf:
+        return False
+    if leaf.isalpha() and leaf.upper() == leaf:
+        return False
+    return True
+
+
 def extract_agent_branch(run_or_agent: dict) -> str | None:
-    """Return the first agent branch name from a normalized run dict."""
+    """Return the agent branch name from a normalized run dict.
+
+    Prefers SDK ``git.branches``. Text fallback (used when Cursor omits git
+    metadata after a failed auto-PR) must not grab the first ``cursor/...``
+    token: summaries often mention abandoned branches or file paths first.
+    """
     git = run_or_agent.get("git") or {}
     branches = git.get("branches") or []
     for item in branches:
@@ -162,19 +195,22 @@ def extract_agent_branch(run_or_agent: dict) -> str | None:
     # Fallback: Cursor often writes the branch into the run result when PR create fails.
     result = run_or_agent.get("result") or ""
     if isinstance(result, str) and result:
-        match = re.search(r"\bBranch\s+(cursor/[A-Za-z0-9._/-]+)\b", result)
+        match = _BRANCH_LABEL_RE.search(result)
         if match:
             return match.group(1)
         # Manual compare links: .../pull/new/cursor/branch-name
-        match = re.search(
-            r"github\.com/[^/\s]+/[^/\s]+/pull/new/(cursor/[A-Za-z0-9._/-]+)",
-            result,
-        )
+        match = _PULL_NEW_BRANCH_RE.search(result)
         if match:
             return match.group(1)
-        match = re.search(r"\b(cursor/[A-Za-z0-9._/-]+)\b", result)
-        if match:
-            return match.group(1)
+        # Prefer the last plausible agent branch — earlier mentions are often
+        # abandoned attempts or prose about prior work.
+        candidates = [
+            m.group(0)
+            for m in _CURSOR_BRANCH_RE.finditer(result)
+            if _looks_like_agent_branch(m.group(0))
+        ]
+        if candidates:
+            return candidates[-1]
     return None
 
 
