@@ -120,10 +120,19 @@ class GitHubClient:
                 page += 1
         return comments
 
-    async def request_bugbot_review(self, repository: str, pr_number: int) -> bool:
-        """Ask Cursor Bugbot to review a PR by commenting ``bugbot run`` (idempotent)."""
+    async def request_bugbot_review(self, repository: str, pr_number: int) -> str:
+        """Ask Cursor Bugbot to review a PR by commenting ``bugbot run``.
+
+        Returns a precise outcome so callers do not treat GitHub failures as
+        ``already_requested`` success:
+
+        - ``"requested"`` — comment posted
+        - ``"already_requested"`` — a ``bugbot run`` comment is already present
+        - ``"disabled"`` — ``bugbot_trigger_on_pr`` is False
+        - ``"failed"`` — listing comments or posting the trigger failed
+        """
         if not get_settings().bugbot_trigger_on_pr:
-            return False
+            return "disabled"
         try:
             existing = await self.list_issue_comments(repository, pr_number)
         except httpx.HTTPError as exc:
@@ -135,7 +144,7 @@ class GitHubClient:
                 pr=pr_number,
                 error=str(exc),
             )
-            return False
+            return "failed"
         for comment in existing:
             body = (comment.get("body") or "").strip().lower()
             if body == "bugbot run" or body.startswith("bugbot run"):
@@ -146,7 +155,7 @@ class GitHubClient:
                     repo=repository,
                     pr=pr_number,
                 )
-                return False
+                return "already_requested"
         ok = await self.post_issue_comment(repository, pr_number, "bugbot run")
         if ok:
             log_event(
@@ -156,7 +165,16 @@ class GitHubClient:
                 repo=repository,
                 pr=pr_number,
             )
-        return ok
+            return "requested"
+        log_event(
+            logger,
+            logging.WARNING,
+            "github.bugbot_trigger_failed",
+            repo=repository,
+            pr=pr_number,
+            error="post_issue_comment returned false",
+        )
+        return "failed"
 
     async def get_repository(self, full_name: str) -> dict:
         """Fetch repository metadata. Raises httpx.HTTPStatusError on failure."""

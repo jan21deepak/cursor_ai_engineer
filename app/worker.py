@@ -188,9 +188,15 @@ async def _safe_request_bugbot(
     pr_url: str = "",
     pr_title: str = "",
 ) -> None:
-    """Trigger Bugbot, track a ReviewTask, and never fail the PR-create path."""
+    """Trigger Bugbot, track a ReviewTask, and never fail the PR-create path.
+
+    Only creates/reuses a ReviewTask when Bugbot was actually requested or an
+    existing ``bugbot run`` comment is present. Failed/disabled triggers must
+    not leave zombie RUNNING review rows that never receive ``BUGBOT_REVIEW``.
+    """
+    outcome = "failed"
     try:
-        await github.request_bugbot_review(repository, pr_number)
+        outcome = await github.request_bugbot_review(repository, pr_number)
     except Exception as exc:
         log_event(
             logger,
@@ -201,6 +207,18 @@ async def _safe_request_bugbot(
             pr=pr_number,
             error=str(exc),
         )
+        return
+    if outcome not in ("requested", "already_requested"):
+        log_event(
+            logger,
+            logging.INFO,
+            "bugbot.review_track_skipped",
+            task_id=task_id,
+            repo=repository,
+            pr=pr_number,
+            outcome=outcome,
+        )
+        return
     try:
         if task_id and (not pr_url or not repository_url or not pr_title):
             with db_session() as session:

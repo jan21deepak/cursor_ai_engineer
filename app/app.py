@@ -802,31 +802,43 @@ async def assign_pulls_to_bugbot(payload: AssignPullsRequest):
     results = []
     for pull in snapshots:
         try:
-            requested = await github.request_bugbot_review(
+            outcome = await github.request_bugbot_review(
                 pull["repository"], pull["pr_number"]
             )
-            ensure_bugbot_review_task(
-                repository=pull["repository"],
-                repository_url=pull.get("repository_url") or "",
-                pr_number=pull["pr_number"],
-                pr_url=pull.get("html_url") or "",
-                pr_title=pull.get("title") or "",
-            )
-            results.append(
-                {
-                    "pull_id": pull["id"],
-                    "ok": True,
-                    "detail": "bugbot_requested" if requested else "bugbot_already_requested",
-                    "pr_number": pull["pr_number"],
-                }
-            )
+            if outcome in ("requested", "already_requested"):
+                ensure_bugbot_review_task(
+                    repository=pull["repository"],
+                    repository_url=pull.get("repository_url") or "",
+                    pr_number=pull["pr_number"],
+                    pr_url=pull.get("html_url") or "",
+                    pr_title=pull.get("title") or "",
+                )
+                results.append(
+                    {
+                        "pull_id": pull["id"],
+                        "ok": True,
+                        "detail": f"bugbot_{outcome}",
+                        "pr_number": pull["pr_number"],
+                    }
+                )
+            else:
+                # ``failed`` / ``disabled`` must not report success — callers used
+                # to treat any falsy bool as "already requested".
+                results.append(
+                    {
+                        "pull_id": pull["id"],
+                        "ok": False,
+                        "detail": f"bugbot_{outcome}",
+                        "pr_number": pull["pr_number"],
+                    }
+                )
             log_event(
                 logger,
                 logging.INFO,
                 "bugbot.assigned",
                 repo=pull["repository"],
                 pr=pull["pr_number"],
-                requested=requested,
+                outcome=outcome,
             )
         except Exception as exc:
             log_event(
