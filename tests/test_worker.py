@@ -62,10 +62,12 @@ class StubGitHub:
         # Mirror production: post idempotent trigger comment
         existing = await self.list_issue_comments(repository, pr_number)
         if any((c.get("body") or "").strip().lower().startswith("bugbot run") for c in existing):
-            return False
-        await self.post_issue_comment(repository, pr_number, "bugbot run")
+            return "already_requested"
+        ok = await self.post_issue_comment(repository, pr_number, "bugbot run")
+        if not ok:
+            return "failed"
         self.bugbot_requests.append((repository, pr_number))
-        return True
+        return "requested"
 
     async def get_pull_request(self, repository, pr_number):
         return self.pull_requests.get((repository, pr_number), {"state": "open"})

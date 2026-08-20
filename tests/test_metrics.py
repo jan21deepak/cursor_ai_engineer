@@ -516,7 +516,7 @@ def test_list_and_assign_pulls_triggers_bugbot(client, monkeypatch):
 
     async def fake_request_bugbot(self, repository, pr_number):
         bugbot_calls.append((repository, pr_number))
-        return True
+        return "requested"
 
     monkeypatch.setattr(
         "app.github.GitHubClient.list_open_pull_requests", fake_list_open_pull_requests
