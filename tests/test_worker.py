@@ -290,6 +290,36 @@ async def test_old_failed_tasks_are_not_rechecked(client, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_poll_once_runs_github_sync_without_cursor(client):
+    """Missing Cursor API key must not skip Bugbot / PR-state GitHub work."""
+    task_id = add_task(
+        status=TaskStatus.COMPLETED,
+        pull_request_url="https://github.com/jan21deepak/omnigent/pull/3",
+        repository="jan21deepak/omnigent",
+        pr_state="open",
+    )
+
+    class Unconfigured:
+        configured = False
+
+    github = StubGitHub(
+        {
+            ("jan21deepak/omnigent", 3): {
+                "state": "closed",
+                "merged": True,
+                "merged_at": "2026-08-02T14:30:47Z",
+            }
+        }
+    )
+    updated = await worker.poll_once(cursor=Unconfigured(), github=github)
+    assert updated >= 1
+    with db_session() as session:
+        row = session.get(Task, task_id)
+        assert row.pr_state == "merged"
+        assert row.pr_merged_at is not None
+
+
+@pytest.mark.asyncio
 async def test_refresh_pr_states_reads_merge_state_from_github(client):
     task_id = add_task(
         status=TaskStatus.COMPLETED,

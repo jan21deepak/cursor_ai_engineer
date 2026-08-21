@@ -1028,169 +1028,170 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
     """Poll all active agents once. Returns number of tasks updated."""
     cursor = cursor or CursorClient()
     github = github or GitHubClient()
-    if not cursor.configured:
-        return 0
-
-    recheck_cutoff = datetime.now(timezone.utc) - timedelta(days=RECHECK_FAILED_DAYS)
-    with db_session() as session:
-        active = (
-            session.query(Task)
-            .filter(Task.status.in_(TaskStatus.ACTIVE), Task.cursor_agent_id.isnot(None))
-            .all()
-        )
-        recoverable = (
-            session.query(Task)
-            .filter(
-                Task.status.in_((TaskStatus.FAILED, TaskStatus.COMPLETED)),
-                Task.pull_request_url.is_(None),
-                Task.cursor_agent_id.isnot(None),
-                Task.created_at >= recheck_cutoff,
-            )
-            .all()
-        )
-        active = active + recoverable
 
     updated = 0
     settings = get_settings()
-    if active:
-        log_event(logger, logging.INFO, "polling.started", active_sessions=len(active))
-        for task in active:
-            try:
-                new_status, pr_url, run_data = await cursor.get_agent_status(
-                    task.cursor_agent_id, task.cursor_run_id
+    # Agent polling needs Cursor; Bugbot / PR-state sync is GitHub-only and must
+    # still run when the Cursor API key is missing (e.g. Assign Pulls → Bugbot).
+    if cursor.configured:
+        recheck_cutoff = datetime.now(timezone.utc) - timedelta(days=RECHECK_FAILED_DAYS)
+        with db_session() as session:
+            active = (
+                session.query(Task)
+                .filter(Task.status.in_(TaskStatus.ACTIVE), Task.cursor_agent_id.isnot(None))
+                .all()
+            )
+            recoverable = (
+                session.query(Task)
+                .filter(
+                    Task.status.in_((TaskStatus.FAILED, TaskStatus.COMPLETED)),
+                    Task.pull_request_url.is_(None),
+                    Task.cursor_agent_id.isnot(None),
+                    Task.created_at >= recheck_cutoff,
                 )
-                if pr_url is None:
-                    pr_url = task.pull_request_url
-                # Cursor often pushes the branch but fails PR create (GitHub App
-                # collaborator / scope). Fall back to the forge PAT.
-                if (
-                    not pr_url
-                    and new_status in (TaskStatus.COMPLETED, TaskStatus.FAILED)
-                ):
-                    try:
-                        pr_url = await ensure_pull_request_for_task(task, run_data, github)
-                        if pr_url and new_status == TaskStatus.FAILED:
-                            # Branch + PR means the fix landed; recover the task.
-                            new_status = TaskStatus.COMPLETED
-                    except Exception as exc:
-                        log_event(
-                            logger,
-                            logging.WARNING,
-                            "polling.pr_fallback_error",
-                            task_id=task.id,
-                            error=str(exc),
-                        )
-                # Prefer FINISHED semantics; if PR merged on GitHub, complete early.
-                if task.pr_state == "merged":
-                    new_status = TaskStatus.COMPLETED
-                run_id = run_data.get("id") or task.cursor_run_id
-            except Exception as exc:
-                log_event(
-                    logger,
-                    logging.ERROR,
-                    "polling.session_error",
-                    task_id=task.id,
-                    agent_id=task.cursor_agent_id,
-                    error=str(exc),
-                )
-                continue
+                .all()
+            )
+            active = active + recoverable
 
-            if (
-                new_status == task.status
-                and pr_url == task.pull_request_url
-                and run_id == task.cursor_run_id
-            ):
-                continue
-
-            summary = None
-            completed_at = None
-            duration = None
-            cost_usd = None
-            if new_status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
-                completed_at = datetime.now(timezone.utc)
-                duration = CursorClient.run_duration_seconds(run_data)
-                if new_status == TaskStatus.COMPLETED:
-                    summary = run_data.get("result")
-                    if not summary:
+        if active:
+            log_event(logger, logging.INFO, "polling.started", active_sessions=len(active))
+            for task in active:
+                try:
+                    new_status, pr_url, run_data = await cursor.get_agent_status(
+                        task.cursor_agent_id, task.cursor_run_id
+                    )
+                    if pr_url is None:
+                        pr_url = task.pull_request_url
+                    # Cursor often pushes the branch but fails PR create (GitHub App
+                    # collaborator / scope). Fall back to the forge PAT.
+                    if (
+                        not pr_url
+                        and new_status in (TaskStatus.COMPLETED, TaskStatus.FAILED)
+                    ):
                         try:
-                            summary = await cursor.get_run_summary(
-                                task.cursor_agent_id, run_id
-                            )
+                            pr_url = await ensure_pull_request_for_task(task, run_data, github)
+                            if pr_url and new_status == TaskStatus.FAILED:
+                                # Branch + PR means the fix landed; recover the task.
+                                new_status = TaskStatus.COMPLETED
                         except Exception as exc:
                             log_event(
                                 logger,
                                 logging.WARNING,
-                                "polling.summary_error",
+                                "polling.pr_fallback_error",
                                 task_id=task.id,
                                 error=str(exc),
                             )
-                    cost_usd = settings.cursor_usd_per_agent_run or None
+                    # Prefer FINISHED semantics; if PR merged on GitHub, complete early.
+                    if task.pr_state == "merged":
+                        new_status = TaskStatus.COMPLETED
+                    run_id = run_data.get("id") or task.cursor_run_id
+                except Exception as exc:
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        "polling.session_error",
+                        task_id=task.id,
+                        agent_id=task.cursor_agent_id,
+                        error=str(exc),
+                    )
+                    continue
 
-            with db_session() as session:
-                db_task = session.get(Task, task.id)
-                old_status = db_task.status
-                db_task.status = new_status
-                if run_id:
-                    db_task.cursor_run_id = run_id
-                if pr_url:
-                    db_task.pull_request_url = pr_url
-                if summary:
-                    db_task.summary = summary
-                if completed_at:
-                    db_task.completed_at = completed_at
-                    db_task.duration_seconds = duration
-                if cost_usd is not None:
-                    db_task.cost_usd = cost_usd
-                db_task.estimated_tokens = None
-                session.flush()
-                refreshed = db_task
+                if (
+                    new_status == task.status
+                    and pr_url == task.pull_request_url
+                    and run_id == task.cursor_run_id
+                ):
+                    continue
 
-            updated += 1
-            log_event(
-                logger,
-                logging.INFO,
-                "task.status_changed",
-                task_id=task.id,
-                agent_id=task.cursor_agent_id,
-                old=old_status,
-                new=new_status,
-            )
-            log_event(logger, logging.INFO, "db.updated", task_id=task.id, status=new_status)
+                summary = None
+                completed_at = None
+                duration = None
+                cost_usd = None
+                if new_status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+                    completed_at = datetime.now(timezone.utc)
+                    duration = CursorClient.run_duration_seconds(run_data)
+                    if new_status == TaskStatus.COMPLETED:
+                        summary = run_data.get("result")
+                        if not summary:
+                            try:
+                                summary = await cursor.get_run_summary(
+                                    task.cursor_agent_id, run_id
+                                )
+                            except Exception as exc:
+                                log_event(
+                                    logger,
+                                    logging.WARNING,
+                                    "polling.summary_error",
+                                    task_id=task.id,
+                                    error=str(exc),
+                                )
+                        cost_usd = settings.cursor_usd_per_agent_run or None
 
-            if new_status == TaskStatus.COMPLETED:
+                with db_session() as session:
+                    db_task = session.get(Task, task.id)
+                    old_status = db_task.status
+                    db_task.status = new_status
+                    if run_id:
+                        db_task.cursor_run_id = run_id
+                    if pr_url:
+                        db_task.pull_request_url = pr_url
+                    if summary:
+                        db_task.summary = summary
+                    if completed_at:
+                        db_task.completed_at = completed_at
+                        db_task.duration_seconds = duration
+                    if cost_usd is not None:
+                        db_task.cost_usd = cost_usd
+                    db_task.estimated_tokens = None
+                    session.flush()
+                    refreshed = db_task
+
+                updated += 1
                 log_event(
                     logger,
                     logging.INFO,
-                    "task.completed",
+                    "task.status_changed",
                     task_id=task.id,
                     agent_id=task.cursor_agent_id,
-                    pr=refreshed.pull_request_url,
-                    runtime_seconds=refreshed.duration_seconds,
+                    old=old_status,
+                    new=new_status,
                 )
-                await github.post_issue_comment(
-                    refreshed.repository,
-                    refreshed.issue_number,
-                    build_completion_comment(refreshed),
-                )
-                if refreshed.pull_request_url:
-                    pr_number = _parse_pr_number(refreshed.pull_request_url)
-                    if pr_number:
-                        await _safe_request_bugbot(
-                            github,
-                            refreshed.repository,
-                            pr_number,
-                            task_id=refreshed.id,
-                        )
-            elif new_status == TaskStatus.FAILED:
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    "task.failed",
-                    task_id=task.id,
-                    agent_id=task.cursor_agent_id,
-                )
+                log_event(logger, logging.INFO, "db.updated", task_id=task.id, status=new_status)
 
-        log_event(logger, logging.INFO, "polling.completed", updated=updated)
+                if new_status == TaskStatus.COMPLETED:
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "task.completed",
+                        task_id=task.id,
+                        agent_id=task.cursor_agent_id,
+                        pr=refreshed.pull_request_url,
+                        runtime_seconds=refreshed.duration_seconds,
+                    )
+                    await github.post_issue_comment(
+                        refreshed.repository,
+                        refreshed.issue_number,
+                        build_completion_comment(refreshed),
+                    )
+                    if refreshed.pull_request_url:
+                        pr_number = _parse_pr_number(refreshed.pull_request_url)
+                        if pr_number:
+                            await _safe_request_bugbot(
+                                github,
+                                refreshed.repository,
+                                pr_number,
+                                task_id=refreshed.id,
+                            )
+                elif new_status == TaskStatus.FAILED:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "task.failed",
+                        task_id=task.id,
+                        agent_id=task.cursor_agent_id,
+                    )
+
+            log_event(logger, logging.INFO, "polling.completed", updated=updated)
 
     with db_session() as session:
         tasks_with_pr = (
@@ -1206,7 +1207,8 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
     updated += await refresh_pr_states(github, tasks_with_pr)
     updated += await finalize_merged_running_tasks()
     updated += await sync_bugbot_reviews_for_open_prs(github)
-    updated += await backfill_durations(cursor, github)
+    if cursor.configured:
+        updated += await backfill_durations(cursor, github)
 
     return updated
 
