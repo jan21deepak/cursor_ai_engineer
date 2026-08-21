@@ -455,7 +455,7 @@ class GitHubClient:
 
         base_repo = ((pr.get("base") or {}).get("repo") or {}).get("full_name") or ""
         head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or ""
-        if same_repo and base_repo and base_repo != repository:
+        if same_repo and base_repo and base_repo.lower() != repository.lower():
             log_event(
                 logger,
                 logging.ERROR,
@@ -467,6 +467,19 @@ class GitHubClient:
             )
             raise RuntimeError(
                 f"PR base repo is {base_repo}, expected same-repo PR on {repository}"
+            )
+        if same_repo and head_repo and head_repo.lower() != repository.lower():
+            log_event(
+                logger,
+                logging.ERROR,
+                "github.pr_wrong_head_repo",
+                repo=repository,
+                base_repo=base_repo,
+                head_repo=head_repo,
+                url=pr.get("html_url"),
+            )
+            raise RuntimeError(
+                f"PR head repo is {head_repo}, expected same-repo PR on {repository}"
             )
 
         log_event(
@@ -483,10 +496,30 @@ class GitHubClient:
         )
         return pr
 
+    @staticmethod
+    def _is_same_repo_head(repository: str, item: dict, head_branch: str) -> bool:
+        """True when an open PR's head is the given branch on ``repository`` (not a fork)."""
+        head = item.get("head") or {}
+        item_head = head.get("ref") or ""
+        if item_head != head_branch:
+            return False
+        head_repo = (head.get("repo") or {}).get("full_name") or ""
+        if head_repo:
+            return head_repo.lower() == repository.lower()
+        # Some payloads omit nested repo; require owner:branch label then.
+        owner = repository.split("/", 1)[0]
+        item_label = (head.get("label") or "").lower()
+        return item_label == f"{owner}:{head_branch}".lower()
+
     async def find_open_pull_request_for_head(
         self, repository: str, head: str
     ) -> dict | None:
-        """Return an open PR whose head branch matches ``head`` (branch name or owner:branch)."""
+        """Return an open same-repo PR whose head branch matches ``head``.
+
+        Never adopts a fork PR that merely reuses the same branch name: the
+        forge opens same-repo PRs (``head=owner:branch``), and a ref-only match
+        would otherwise hijack delivery onto an unrelated head.
+        """
         head_branch = head.split(":", 1)[-1]
         owner = repository.split("/", 1)[0]
         candidates = {head_branch, f"{owner}:{head_branch}", head}
@@ -500,9 +533,11 @@ class GitHubClient:
                 for item in resp.json() or []:
                     item_head = ((item.get("head") or {}).get("ref") or "")
                     item_label = ((item.get("head") or {}).get("label") or "")
-                    if item_head in candidates or item_label in candidates:
+                    if item_head not in candidates and item_label not in candidates:
+                        continue
+                    if self._is_same_repo_head(repository, item, head_branch):
                         return item
-            # Fallback: list open PRs and match by branch name.
+            # Fallback: list open PRs and match by same-repo head branch only.
             resp = await client.get(
                 f"{self.api_url}/repos/{repository}/pulls",
                 headers=self._headers(),
@@ -510,8 +545,7 @@ class GitHubClient:
             )
             resp.raise_for_status()
             for item in resp.json() or []:
-                item_head = ((item.get("head") or {}).get("ref") or "")
-                if item_head == head_branch:
+                if self._is_same_repo_head(repository, item, head_branch):
                     return item
         return None
 
