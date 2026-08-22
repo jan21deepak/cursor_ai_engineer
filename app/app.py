@@ -637,18 +637,13 @@ async def assign_issues_to_cursor(payload: AssignIssuesRequest):
             labels = []
 
         await github.ensure_label(issue["repository"], settings.trigger_label)
-        labeled = True
-        if settings.trigger_label not in labels:
-            labeled = await github.add_issue_label(
-                issue["repository"], issue["issue_number"], settings.trigger_label
-            )
-            labels = list(labels) + [settings.trigger_label]
-            # Keep local sync in sync for the Issues UI "assigned" badge path.
-            with db_session() as session:
-                row = session.get(SyncedIssue, issue["id"])
-                if row is not None:
-                    row.labels = json.dumps(labels)
-
+        # Always POST the label (GitHub treats this as idempotent). Never trust a
+        # local SyncedIssue.labels cache to skip the write: a prior failed add that
+        # still persisted the label locally would permanently skip GitHub and leave
+        # retries unable to apply Cursor-complete (webhook path stays dead).
+        labeled = await github.add_issue_label(
+            issue["repository"], issue["issue_number"], settings.trigger_label
+        )
         if not labeled:
             results.append(
                 {
@@ -658,6 +653,13 @@ async def assign_issues_to_cursor(payload: AssignIssuesRequest):
                 }
             )
             continue
+
+        if settings.trigger_label not in labels:
+            labels = list(labels) + [settings.trigger_label]
+            with db_session() as session:
+                row = session.get(SyncedIssue, issue["id"])
+                if row is not None:
+                    row.labels = json.dumps(labels)
 
         result = None
         if prefer_webhook:
