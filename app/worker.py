@@ -13,7 +13,7 @@ from app.database import db_session
 from app.github import GitHubClient
 from app.logging_conf import log_event
 from app.models import ReviewTask, Task, TaskStatus
-from app.repos import resolve_agent_launch_config
+from app.repos import resolve_agent_launch_config, pull_request_belongs_to_repository
 from app.timeutil import format_sgt
 
 logger = logging.getLogger("app.worker")
@@ -105,6 +105,13 @@ def _parse_pr_number(pr_url: str) -> int | None:
     return None
 
 
+def _same_repo_pr_url(pr_url: str | None, repository: str | None) -> str | None:
+    """Return ``pr_url`` only when it targets ``repository``; else None."""
+    if pr_url and pull_request_belongs_to_repository(pr_url, repository):
+        return pr_url
+    return None
+
+
 BUGBOT_AGENT_ID = "bugbot"
 BUGBOT_REVIEW_MARKER = "BUGBOT_REVIEW"
 
@@ -115,10 +122,24 @@ def _persist_task_pr_url(task_id: int, pr_url: str) -> None:
         return
     with db_session() as session:
         db_task = session.get(Task, task_id)
-        if db_task and not db_task.pull_request_url:
-            db_task.pull_request_url = pr_url
-            if not db_task.pr_state:
-                db_task.pr_state = "open"
+        if db_task is None:
+            return
+        if not pull_request_belongs_to_repository(pr_url, db_task.repository):
+            log_event(
+                logger,
+                logging.WARNING,
+                "github.pr_foreign_url_ignored",
+                task_id=task_id,
+                repo=db_task.repository,
+                url=pr_url,
+            )
+            return
+        existing = db_task.pull_request_url
+        if existing and pull_request_belongs_to_repository(existing, db_task.repository):
+            return
+        db_task.pull_request_url = pr_url
+        if not db_task.pr_state:
+            db_task.pr_state = "open"
 
 
 def ensure_bugbot_review_task(
@@ -241,9 +262,18 @@ async def ensure_pull_request_for_task(
     starting_ref) so review + merge tracking can continue.
     """
     if task.pull_request_url:
-        return task.pull_request_url
+        if pull_request_belongs_to_repository(task.pull_request_url, task.repository):
+            return task.pull_request_url
+        log_event(
+            logger,
+            logging.WARNING,
+            "github.pr_foreign_url_cleared",
+            task_id=task.id,
+            repo=task.repository,
+            url=task.pull_request_url,
+        )
 
-    branch = extract_agent_branch(run_data)
+    branch = extract_agent_branch(run_data, repository=task.repository)
     if not branch:
         return None
 
@@ -580,6 +610,8 @@ async def sync_bugbot_reviews_for_open_prs(github: GitHubClient | None = None) -
         }
         snapshots = []
         for t in tasks:
+            if not pull_request_belongs_to_repository(t.pull_request_url, t.repository):
+                continue
             pr_number = _parse_pr_number(t.pull_request_url or "")
             if not pr_number:
                 continue
@@ -868,6 +900,16 @@ async def refresh_pr_states(github: GitHubClient, tasks: list[Task]) -> int:
         pr_number = _parse_pr_number(task.pull_request_url)
         if not pr_number:
             continue
+        if not pull_request_belongs_to_repository(task.pull_request_url, task.repository):
+            log_event(
+                logger,
+                logging.WARNING,
+                "pr.state_foreign_url_skipped",
+                task_id=task.id,
+                repo=task.repository,
+                pr=task.pull_request_url,
+            )
+            continue
         try:
             pr = await github.get_pull_request(task.repository, pr_number)
         except httpx.HTTPError as exc:
@@ -1038,16 +1080,22 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
             .filter(Task.status.in_(TaskStatus.ACTIVE), Task.cursor_agent_id.isnot(None))
             .all()
         )
-        recoverable = (
+        # Re-check finished tasks that still lack a *same-repo* PR (missing or
+        # pointing at an upstream / other repository).
+        recent_finished = (
             session.query(Task)
             .filter(
                 Task.status.in_((TaskStatus.FAILED, TaskStatus.COMPLETED)),
-                Task.pull_request_url.is_(None),
                 Task.cursor_agent_id.isnot(None),
                 Task.created_at >= recheck_cutoff,
             )
             .all()
         )
+        recoverable = [
+            task
+            for task in recent_finished
+            if not _same_repo_pr_url(task.pull_request_url, task.repository)
+        ]
         active = active + recoverable
 
     updated = 0
@@ -1059,8 +1107,27 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
                 new_status, pr_url, run_data = await cursor.get_agent_status(
                     task.cursor_agent_id, task.cursor_run_id
                 )
+                # Never trust a Cursor-reported PR on a different repository
+                # (common on forks: agent / SDK links the upstream parent PR).
+                # Dropping it re-enables same-repo PAT fallback below.
+                reported = pr_url
+                pr_url = _same_repo_pr_url(pr_url, task.repository)
+                if reported and not pr_url:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "polling.foreign_pr_ignored",
+                        task_id=task.id,
+                        repo=task.repository,
+                        url=reported,
+                    )
+                stored = _same_repo_pr_url(task.pull_request_url, task.repository)
                 if pr_url is None:
-                    pr_url = task.pull_request_url
+                    pr_url = stored
+                foreign_stored = bool(
+                    task.pull_request_url
+                    and not stored
+                )
                 # Cursor often pushes the branch but fails PR create (GitHub App
                 # collaborator / scope). Fall back to the forge PAT.
                 if (
@@ -1099,6 +1166,7 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
                 new_status == task.status
                 and pr_url == task.pull_request_url
                 and run_id == task.cursor_run_id
+                and not foreign_stored
             ):
                 continue
 
@@ -1134,6 +1202,12 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
                     db_task.cursor_run_id = run_id
                 if pr_url:
                     db_task.pull_request_url = pr_url
+                elif foreign_stored:
+                    # Drop the upstream / cross-repo link so UI + Bugbot stop
+                    # targeting the wrong repository.
+                    db_task.pull_request_url = None
+                    if db_task.pr_state != "merged":
+                        db_task.pr_state = None
                 if summary:
                     db_task.summary = summary
                 if completed_at:

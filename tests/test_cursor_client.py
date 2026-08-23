@@ -93,6 +93,65 @@ class TestExtractPr:
         }
         assert extract_pull_request_url(run) == "https://github.com/org/repo/pull/9"
 
+    def test_extract_ignores_foreign_pr_when_repository_set(self):
+        run = {
+            "git": {
+                "branches": [
+                    {
+                        "repoUrl": "github.com/jan21deepak/omnigent",
+                        "branch": "cursor/fix",
+                        "prUrl": "https://github.com/Omni-AIgent/omnigent/pull/412",
+                    },
+                    {
+                        "repoUrl": "github.com/jan21deepak/omnigent",
+                        "branch": "cursor/fix",
+                        "prUrl": "https://github.com/jan21deepak/omnigent/pull/9",
+                    },
+                ]
+            }
+        }
+        assert (
+            extract_pull_request_url(run, repository="jan21deepak/omnigent")
+            == "https://github.com/jan21deepak/omnigent/pull/9"
+        )
+        assert extract_pull_request_url(run, repository="jan21deepak/omnigent") != (
+            "https://github.com/Omni-AIgent/omnigent/pull/412"
+        )
+
+    def test_extract_returns_none_when_only_foreign_pr(self):
+        run = {
+            "git": {
+                "branches": [
+                    {
+                        "prUrl": "https://github.com/Omni-AIgent/omnigent/pull/412",
+                    }
+                ]
+            }
+        }
+        assert extract_pull_request_url(run, repository="jan21deepak/omnigent") is None
+
+    def test_extract_branch_prefers_matching_repo_url(self):
+        run = {
+            "git": {
+                "branches": [
+                    {
+                        "repoUrl": "github.com/other/workspace",
+                        "branch": "cursor/abandoned",
+                        "prUrl": "",
+                    },
+                    {
+                        "repoUrl": "github.com/jan21deepak/omnigent",
+                        "branch": "cursor/real-fix",
+                        "prUrl": "",
+                    },
+                ]
+            }
+        }
+        assert (
+            extract_agent_branch(run, repository="jan21deepak/omnigent")
+            == "cursor/real-fix"
+        )
+
     def test_extract_branch_from_git(self):
         run = {
             "git": {

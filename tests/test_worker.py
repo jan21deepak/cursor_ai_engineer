@@ -231,6 +231,95 @@ async def test_pr_fallback_opens_pr_when_cursor_only_pushed_branch(client, monke
 
 
 @pytest.mark.asyncio
+async def test_foreign_upstream_pr_url_is_ignored_for_same_repo_fallback(client, monkeypatch):
+    """Cursor linking an upstream parent PR must not skip forge same-repo create.
+
+    On forks, agents often open (or SDK reports) a PR against the upstream
+    parent. Trusting that URL attached the wrong PR, skipped PAT fallback, and
+    pointed Bugbot / PR-state sync at fork#N for an unrelated number.
+    """
+    task_id = add_task(
+        status=TaskStatus.RUNNING,
+        completed_at=None,
+        duration_seconds=None,
+        issue_number=58,
+        issue_title="[Bug] fix hover",
+        repository="jan21deepak/omnigent",
+        repository_url="https://github.com/jan21deepak/omnigent",
+    )
+    upstream_pr = "https://github.com/Omni-AIgent/omnigent/pull/412"
+    cursor = StubCursor(
+        {
+            "id": "run-abc",
+            "status": "FINISHED",
+            "result": "Opened PR against upstream by mistake.",
+            "durationMs": 8000,
+            "git": {
+                "branches": [
+                    {
+                        "repoUrl": "https://github.com/jan21deepak/omnigent",
+                        "branch": "cursor/fix-hover-5c45",
+                        "prUrl": upstream_pr,
+                    }
+                ]
+            },
+        }
+    )
+    github = StubGitHub()
+    monkeypatch.setattr(worker, "ensure_review_for_pr", _noop)
+    monkeypatch.setattr(worker, "poll_reviews_once", _zero)
+
+    await worker.poll_once(cursor=cursor, github=github)
+
+    with db_session() as session:
+        task = session.get(Task, task_id)
+        assert task.status == TaskStatus.COMPLETED
+        assert task.pull_request_url == "https://github.com/jan21deepak/omnigent/pull/99"
+        assert task.pull_request_url != upstream_pr
+    assert github.created_prs, "forge must open a same-repo PR after ignoring upstream link"
+    assert github.bugbot_requests == [("jan21deepak/omnigent", 99)]
+
+
+@pytest.mark.asyncio
+async def test_stored_foreign_pr_url_is_cleared_and_replaced(client, monkeypatch):
+    """A previously persisted upstream PR link is cleared and replaced on poll."""
+    task_id = add_task(
+        status=TaskStatus.COMPLETED,
+        pull_request_url="https://github.com/Omni-AIgent/omnigent/pull/412",
+        pr_state="open",
+        issue_number=58,
+        issue_title="[Bug] fix hover",
+    )
+    cursor = StubCursor(
+        {
+            "id": "run-abc",
+            "status": "FINISHED",
+            "result": "Branch cursor/fix-hover-5c45 is pushed.",
+            "durationMs": 8000,
+            "git": {
+                "branches": [
+                    {
+                        "repoUrl": "github.com/jan21deepak/omnigent",
+                        "branch": "cursor/fix-hover-5c45",
+                        "prUrl": "",
+                    }
+                ]
+            },
+        }
+    )
+    github = StubGitHub()
+    monkeypatch.setattr(worker, "ensure_review_for_pr", _noop)
+    monkeypatch.setattr(worker, "poll_reviews_once", _zero)
+
+    await worker.poll_once(cursor=cursor, github=github)
+
+    with db_session() as session:
+        task = session.get(Task, task_id)
+        assert task.pull_request_url == "https://github.com/jan21deepak/omnigent/pull/99"
+    assert github.created_prs
+
+
+@pytest.mark.asyncio
 async def test_review_completion_does_not_auto_merge_by_default(client, monkeypatch):
     """REVIEW_AUTO_MERGE defaults to false so Bugbot can review before merge."""
     from app.config import get_settings
