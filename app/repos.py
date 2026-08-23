@@ -18,9 +18,49 @@ def parse_repository_ref(value: str) -> str | None:
     match = _GITHUB_REPO_RE.match(raw)
     if match:
         return f"{match.group(1)}/{match.group(2)}"
+    # Cursor SDK often omits the scheme: github.com/owner/repo
+    if raw.lower().startswith("github.com/"):
+        match = _GITHUB_REPO_RE.match(f"https://{raw}")
+        if match:
+            return f"{match.group(1)}/{match.group(2)}"
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw):
         return raw
     return None
+
+
+def pull_request_belongs_to_repository(pr_url: str | None, repository: str | None) -> bool:
+    """True when ``pr_url`` is a GitHub PR on ``repository`` (owner/repo).
+
+    Forge must ignore Cursor-reported PR links that point at an upstream parent
+    or any other repo — otherwise Bugbot / PR-state sync run against the wrong
+    target and same-repo PAT fallback never runs.
+    """
+    if not pr_url or not repository:
+        return False
+    expected = parse_repository_ref(repository)
+    if not expected:
+        return False
+    raw = pr_url.strip()
+    match = re.search(
+        r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/\d+",
+        raw,
+        re.IGNORECASE,
+    )
+    if not match:
+        return False
+    actual = f"{match.group(1)}/{match.group(2)}"
+    return actual.lower() == expected.lower()
+
+
+def repo_url_matches_repository(repo_url: str | None, repository: str | None) -> bool:
+    """True when a Cursor ``repoUrl`` / clone URL refers to ``repository``."""
+    if not repository:
+        return False
+    expected = parse_repository_ref(repository)
+    actual = parse_repository_ref(repo_url or "")
+    if not expected or not actual:
+        return False
+    return actual.lower() == expected.lower()
 
 
 def resolve_agent_launch_config(

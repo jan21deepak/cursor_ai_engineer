@@ -26,6 +26,7 @@ from cursor_sdk import (
 from app.config import get_settings
 from app.logging_conf import log_event
 from app.models import TaskStatus
+from app.repos import pull_request_belongs_to_repository, repo_url_matches_repository
 
 logger = logging.getLogger("app.cursor")
 
@@ -126,37 +127,86 @@ def map_run_status(
     return TaskStatus.RUNNING
 
 
-def extract_pull_request_url(run_or_agent: dict) -> str | None:
-    """Pull PR URL from a normalized run dict (SDK git snapshot)."""
+def extract_pull_request_url(
+    run_or_agent: dict,
+    *,
+    repository: str | None = None,
+) -> str | None:
+    """Pull PR URL from a normalized run dict (SDK git snapshot).
+
+    When ``repository`` is set, only return a PR that belongs to that
+    owner/repo. Upstream / cross-repo links are ignored so callers fall back
+    to forge same-repo PR creation.
+    """
     git = run_or_agent.get("git") or {}
     branches = git.get("branches") or []
+    fallback: str | None = None
     for item in branches:
-        if isinstance(item, dict):
-            url = item.get("prUrl") or item.get("pr_url")
-            if url:
+        if not isinstance(item, dict):
+            continue
+        url = (item.get("prUrl") or item.get("pr_url") or "").strip()
+        if not url:
+            continue
+        if repository:
+            if pull_request_belongs_to_repository(url, repository):
                 return url
+            # Remember first URL only if we never get a same-repo match and
+            # repository filtering is off — never return foreign URLs.
+            continue
+        if fallback is None:
+            fallback = url
+    if fallback:
+        return fallback
     for key in ("run", "latestRun", "latest_run"):
         nested = run_or_agent.get(key)
         if isinstance(nested, dict):
-            found = extract_pull_request_url(nested)
+            found = extract_pull_request_url(nested, repository=repository)
             if found:
                 return found
     return None
 
 
-def extract_agent_branch(run_or_agent: dict) -> str | None:
-    """Return the first agent branch name from a normalized run dict."""
+def extract_agent_branch(
+    run_or_agent: dict,
+    *,
+    repository: str | None = None,
+) -> str | None:
+    """Return an agent branch name from a normalized run dict.
+
+    Prefers a branch whose ``repoUrl`` matches ``repository`` when provided,
+    so multi-branch snapshots do not hand forge an abandoned / wrong-repo ref.
+    """
     git = run_or_agent.get("git") or {}
     branches = git.get("branches") or []
+    fallback: str | None = None
     for item in branches:
-        if isinstance(item, dict):
-            branch = item.get("branch") or ""
-            if branch:
-                return branch
+        if not isinstance(item, dict):
+            continue
+        branch = (item.get("branch") or "").strip()
+        if not branch:
+            continue
+        if repository and repo_url_matches_repository(
+            item.get("repoUrl") or item.get("repo_url"), repository
+        ):
+            return branch
+        if fallback is None:
+            fallback = branch
+    if fallback and not repository:
+        return fallback
+    # When filtering by repository, only use an unmatched fallback if no
+    # repoUrl was present on any branch row (legacy single-repo snapshots).
+    if fallback and repository:
+        any_repo_url = any(
+            isinstance(item, dict)
+            and (item.get("repoUrl") or item.get("repo_url"))
+            for item in branches
+        )
+        if not any_repo_url:
+            return fallback
     for key in ("run", "latestRun", "latest_run"):
         nested = run_or_agent.get(key)
         if isinstance(nested, dict):
-            found = extract_agent_branch(nested)
+            found = extract_agent_branch(nested, repository=repository)
             if found:
                 return found
     # Fallback: Cursor often writes the branch into the run result when PR create fails.
