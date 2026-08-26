@@ -7,10 +7,13 @@ from app.repos import parse_repository_ref
 from app.timeutil import now_sgt
 
 
-def add_task(session, status, duration=None, acus_consumed=None, cost_usd=None, pr_url=None, pr_state=None):
+def add_task(session, status, duration=None, acus_consumed=None, cost_usd=None, pr_url=None, pr_state=None, issue_number=None):
+    if issue_number is None:
+        # Avoid colliding with the partial unique index on in-flight (repo, issue).
+        issue_number = session.query(Task).count() + 1
     task = Task(
         repository="jan21deepak/superset",
-        issue_number=1,
+        issue_number=issue_number,
         issue_title="t",
         cursor_agent_id=f"session-{status}-{duration}",
         status=status,
@@ -22,6 +25,7 @@ def add_task(session, status, duration=None, acus_consumed=None, cost_usd=None, 
         completed_at=datetime.now(timezone.utc) if duration else None,
     )
     session.add(task)
+    session.flush()
 
 
 def add_review(session, status, duration=None, merged=False):

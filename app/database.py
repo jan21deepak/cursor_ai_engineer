@@ -71,10 +71,99 @@ def _run_lightweight_migrations(engine) -> None:
                 )
 
 
+def _ensure_active_task_unique_index(engine) -> None:
+    """Prevent duplicate in-flight tasks for the same repo + issue (TOCTOU guard).
+
+    ``create_and_dispatch_task`` checks then inserts. Concurrent webhook + Assign
+    fallback can both pass the SELECT and launch two Cloud Agents. A partial
+    unique index on queued/running makes the loser fail at INSERT so only one
+    agent is created. COMPLETED/FAILED rows are excluded so metrics fixtures and
+    intentional retries after failure still work; the app-level duplicate check
+    still rejects re-dispatch while a completed task exists.
+    """
+    inspector = inspect(engine)
+    if "tasks" not in inspector.get_table_names():
+        return
+    existing = {idx["name"] for idx in inspector.get_indexes("tasks")}
+    if "uq_tasks_active_repo_issue" in existing:
+        return
+
+    with engine.begin() as conn:
+        dupes = conn.execute(
+            text(
+                """
+                SELECT repository, issue_number
+                FROM tasks
+                WHERE status IN ('queued', 'running')
+                GROUP BY repository, issue_number
+                HAVING COUNT(*) > 1
+                """
+            )
+        ).fetchall()
+        for repository, issue_number in dupes:
+            ids = [
+                row[0]
+                for row in conn.execute(
+                    text(
+                        """
+                        SELECT id FROM tasks
+                        WHERE repository = :repository
+                          AND issue_number = :issue_number
+                          AND status IN ('queued', 'running')
+                        ORDER BY id ASC
+                        """
+                    ),
+                    {"repository": repository, "issue_number": issue_number},
+                ).fetchall()
+            ]
+            for dup_id in ids[1:]:
+                conn.execute(
+                    text(
+                        """
+                        UPDATE tasks
+                        SET status = 'failed',
+                            error = CASE
+                                WHEN error IS NULL OR error = ''
+                                THEN 'superseded: duplicate active task'
+                                ELSE error || ' [superseded: duplicate active task]'
+                            END
+                        WHERE id = :id
+                        """
+                    ),
+                    {"id": dup_id},
+                )
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "db.duplicate_active_task_superseded",
+                    task_id=dup_id,
+                    repo=repository,
+                    issue=issue_number,
+                )
+
+        conn.execute(
+            text(
+                """
+                CREATE UNIQUE INDEX uq_tasks_active_repo_issue
+                ON tasks(repository, issue_number)
+                WHERE status IN ('queued', 'running')
+                """
+            )
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "db.migration_applied",
+            table="tasks",
+            index="uq_tasks_active_repo_issue",
+        )
+
+
 def init_db() -> None:
     engine = get_engine()
     _run_lightweight_migrations(engine)
     Base.metadata.create_all(engine)
+    _ensure_active_task_unique_index(engine)
     log_event(logger, logging.INFO, "db.initialized", url=get_settings().database_url)
 
 
