@@ -3,6 +3,8 @@
 import json
 import logging
 
+from sqlalchemy.exc import IntegrityError
+
 from app.cursor_client import CursorClient, build_prompt
 from app.database import db_session
 from app.logging_conf import log_event
@@ -11,6 +13,8 @@ from app.repos import resolve_agent_launch_config
 
 logger = logging.getLogger("app.tasks")
 
+_ACTIVE_TASK_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.COMPLETED)
+
 
 class TaskCreateError(Exception):
     def __init__(self, message: str, status_code: int = 400, task_id: int | None = None):
@@ -18,6 +22,19 @@ class TaskCreateError(Exception):
         self.message = message
         self.status_code = status_code
         self.task_id = task_id
+
+
+def _find_active_task(session, repository: str, issue_number: int) -> Task | None:
+    return (
+        session.query(Task)
+        .filter(
+            Task.repository == repository,
+            Task.issue_number == issue_number,
+            Task.status.in_(_ACTIVE_TASK_STATUSES),
+        )
+        .order_by(Task.id.asc())
+        .first()
+    )
 
 
 async def create_and_dispatch_task(
@@ -33,35 +50,48 @@ async def create_and_dispatch_task(
 
     Returns ``{"task_id": int, "agent_id": str | None, "run_id": str | None, "status": str}``.
     """
-    with db_session() as session:
-        existing = (
-            session.query(Task)
-            .filter(
-                Task.repository == repository,
-                Task.issue_number == issue_number,
-                Task.status.in_((TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.COMPLETED)),
+    try:
+        with db_session() as session:
+            existing = _find_active_task(session, repository, issue_number)
+            if existing:
+                raise TaskCreateError(
+                    "duplicate: task already exists",
+                    status_code=200,
+                    task_id=existing.id,
+                )
+
+            task = Task(
+                repository=repository,
+                repository_url=repository_url,
+                issue_number=issue_number,
+                issue_title=issue_title,
+                issue_body=issue_body or "",
+                labels=json.dumps(labels or []),
+                status=TaskStatus.QUEUED,
             )
-            .first()
-        )
+            session.add(task)
+            session.flush()
+            task_id = task.id
+    except IntegrityError:
+        # Concurrent webhook + Assign (or double delivery) both passed the
+        # SELECT; the partial unique index rejected the second INSERT.
+        with db_session() as session:
+            existing = _find_active_task(session, repository, issue_number)
         if existing:
+            log_event(
+                logger,
+                logging.INFO,
+                "task.duplicate_race",
+                task_id=existing.id,
+                repo=repository,
+                issue=issue_number,
+            )
             raise TaskCreateError(
                 "duplicate: task already exists",
                 status_code=200,
                 task_id=existing.id,
-            )
-
-        task = Task(
-            repository=repository,
-            repository_url=repository_url,
-            issue_number=issue_number,
-            issue_title=issue_title,
-            issue_body=issue_body or "",
-            labels=json.dumps(labels or []),
-            status=TaskStatus.QUEUED,
-        )
-        session.add(task)
-        session.flush()
-        task_id = task.id
+            ) from None
+        raise
 
     log_event(
         logger, logging.INFO, "task.created",
