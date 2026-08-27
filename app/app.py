@@ -662,6 +662,9 @@ async def assign_issues_to_cursor(payload: AssignIssuesRequest):
         result = None
         if prefer_webhook:
             # Label delivery is async; wait briefly for webhook → create_and_dispatch.
+            # Only treat the webhook path as done once a Cursor agent is linked.
+            # An agent-less QUEUED row is an in-flight (or crashed) insert — accepting
+            # it as success skips fallback dispatch and reports a false launch.
             for _ in range(8):
                 await asyncio.sleep(0.5)
                 with db_session() as session:
@@ -673,6 +676,7 @@ async def assign_issues_to_cursor(payload: AssignIssuesRequest):
                             Task.status.in_(
                                 (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.COMPLETED)
                             ),
+                            Task.cursor_agent_id.isnot(None),
                         )
                         .order_by(Task.id.desc())
                         .first()
@@ -699,11 +703,33 @@ async def assign_issues_to_cursor(payload: AssignIssuesRequest):
                 )
                 result = {**dispatched, "via": "direct" if not prefer_webhook else "webhook_fallback"}
             except TaskCreateError as exc:
+                # Duplicate success is only real when the existing task has an agent.
+                # Agent-less QUEUED duplicates mean the webhook insert never linked —
+                # do not report ok (blocks silent "assigned" with no Cloud Agent).
+                ok = exc.status_code == 200
+                if ok and exc.task_id is not None:
+                    with db_session() as session:
+                        dup = session.get(Task, exc.task_id)
+                        if (
+                            dup is not None
+                            and dup.status == TaskStatus.QUEUED
+                            and not dup.cursor_agent_id
+                        ):
+                            ok = False
                 results.append(
                     {
                         "issue_id": issue["id"],
-                        "ok": exc.status_code == 200,
-                        "detail": exc.message,
+                        "ok": ok,
+                        "detail": (
+                            exc.message
+                            if ok
+                            else (
+                                "task queued without a Cursor agent; retry assign after "
+                                "checking Cursor configuration"
+                                if exc.status_code == 200
+                                else exc.message
+                            )
+                        ),
                         "task_id": exc.task_id,
                         "label": settings.trigger_label,
                     }
