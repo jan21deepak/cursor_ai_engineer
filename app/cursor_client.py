@@ -14,12 +14,14 @@ from typing import Any
 import httpx
 from cursor_sdk import (
     Agent,
+    AgentNotFoundError,
     AgentOptions,
     CloudAgentOptions,
     CloudEnvironment,
     CloudRepository,
     Cursor,
     CursorAgentError,
+    NotFoundError,
     close_default_client,
 )
 
@@ -422,9 +424,29 @@ class CursorClient:
     def _get_agent_status_sync(
         self, agent_id: str, run_id: str | None
     ) -> tuple[str, str | None, dict]:
+        """Resolve the latest usable run for an agent.
+
+        A stored ``run_id`` can become unreadable (GC'd / wrong id) while the
+        agent still exists. Fall back to ``list_runs`` on run-level NotFound so
+        polling does not wedge forever. Agent-level NotFound propagates.
+        """
+        run = None
         if run_id:
-            run = self._get_run_sync(agent_id, run_id)
-        else:
+            try:
+                run = self._get_run_sync(agent_id, run_id)
+            except AgentNotFoundError:
+                raise
+            except NotFoundError as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "cursor.run_not_found_fallback",
+                    agent_id=agent_id,
+                    run_id=run_id,
+                    error=str(exc),
+                )
+                run = None
+        if run is None:
             run = self._latest_run_sync(agent_id)
             if run is None:
                 return TaskStatus.QUEUED, None, {}

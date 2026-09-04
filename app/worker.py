@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from sqlalchemy import or_
 
+from cursor_sdk import AgentNotFoundError, NotFoundError
+
 from app.config import get_settings
 from app.cursor_client import CursorClient, extract_agent_branch
 from app.database import db_session
@@ -1084,6 +1086,28 @@ async def poll_once(cursor: CursorClient | None = None, github: GitHubClient | N
                 if task.pr_state == "merged":
                     new_status = TaskStatus.COMPLETED
                 run_id = run_data.get("id") or task.cursor_run_id
+            except (AgentNotFoundError, NotFoundError) as exc:
+                # Permanent: agent/run is gone. Fail the task so Assign/webhook
+                # can relaunch; otherwise RUNNING forever blocks retries.
+                with db_session() as session:
+                    db_task = session.get(Task, task.id)
+                    if db_task is None:
+                        continue
+                    if db_task.status not in TaskStatus.ACTIVE:
+                        continue
+                    db_task.status = TaskStatus.FAILED
+                    db_task.error = f"Cursor agent unreachable: {exc}"
+                    db_task.completed_at = datetime.now(timezone.utc)
+                updated += 1
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "polling.agent_unreachable",
+                    task_id=task.id,
+                    agent_id=task.cursor_agent_id,
+                    error=str(exc),
+                )
+                continue
             except Exception as exc:
                 log_event(
                     logger,
