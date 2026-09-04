@@ -290,6 +290,53 @@ async def test_old_failed_tasks_are_not_rechecked(client, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_poll_marks_failed_when_cursor_agent_permanently_gone(client, monkeypatch):
+    """AgentNotFound must not leave RUNNING forever (blocks Assign retries)."""
+    from cursor_sdk import AgentNotFoundError
+
+    task_id = add_task(status=TaskStatus.RUNNING, completed_at=None, duration_seconds=None)
+
+    class Gone(StubCursor):
+        async def get_agent_status(self, agent_id, run_id=None):
+            raise AgentNotFoundError("agent deleted", code="not_found", status=404)
+
+    monkeypatch.setattr(worker, "ensure_review_for_pr", _noop)
+    monkeypatch.setattr(worker, "poll_reviews_once", _zero)
+    monkeypatch.setattr(worker, "sync_bugbot_reviews_for_open_prs", _zero)
+    monkeypatch.setattr(worker, "backfill_durations", _zero)
+
+    updated = await worker.poll_once(cursor=Gone({}), github=StubGitHub())
+    assert updated == 1
+
+    with db_session() as session:
+        task = session.get(Task, task_id)
+        assert task.status == TaskStatus.FAILED
+        assert "unreachable" in (task.error or "").lower()
+        assert task.completed_at is not None
+
+
+@pytest.mark.asyncio
+async def test_poll_keeps_running_on_transient_cursor_errors(client, monkeypatch):
+    """Network blips must not fail the task — next poll should retry."""
+    task_id = add_task(status=TaskStatus.RUNNING, completed_at=None, duration_seconds=None)
+
+    class Flaky(StubCursor):
+        async def get_agent_status(self, agent_id, run_id=None):
+            raise RuntimeError("temporary bridge timeout")
+
+    monkeypatch.setattr(worker, "ensure_review_for_pr", _noop)
+    monkeypatch.setattr(worker, "poll_reviews_once", _zero)
+    monkeypatch.setattr(worker, "sync_bugbot_reviews_for_open_prs", _zero)
+    monkeypatch.setattr(worker, "backfill_durations", _zero)
+
+    updated = await worker.poll_once(cursor=Flaky({}), github=StubGitHub())
+    assert updated == 0
+
+    with db_session() as session:
+        assert session.get(Task, task_id).status == TaskStatus.RUNNING
+
+
+@pytest.mark.asyncio
 async def test_refresh_pr_states_reads_merge_state_from_github(client):
     task_id = add_task(
         status=TaskStatus.COMPLETED,

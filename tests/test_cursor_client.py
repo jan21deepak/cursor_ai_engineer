@@ -320,6 +320,50 @@ class TestClientSdk:
         assert run["result"] == "Done"
 
     @pytest.mark.asyncio
+    async def test_get_agent_status_falls_back_when_stored_run_missing(self, monkeypatch):
+        from cursor_sdk import NotFoundError
+
+        branch = SimpleNamespace(
+            repo_url="github.com/org/repo",
+            branch="cursor/fix",
+            pr_url="https://github.com/org/repo/pull/2",
+        )
+        latest = SimpleNamespace(
+            id="run-2",
+            agent_id="bc-abc",
+            status="finished",
+            result="Recovered via list_runs",
+            duration_ms=3000,
+            git=SimpleNamespace(branches=[branch]),
+            created_at=None,
+        )
+        monkeypatch.setattr(
+            "app.cursor_client.Agent.get_run",
+            MagicMock(side_effect=NotFoundError("run gone", code="not_found", status=404)),
+        )
+        monkeypatch.setattr(
+            "app.cursor_client.Agent.list_runs",
+            MagicMock(return_value=SimpleNamespace(items=[latest])),
+        )
+        client = CursorClient(api_key="crsr_test")
+        status, pr, run = await client.get_agent_status("bc-abc", "run-stale")
+        assert status == TaskStatus.COMPLETED
+        assert run["id"] == "run-2"
+        assert pr.endswith("/pull/2")
+
+    @pytest.mark.asyncio
+    async def test_get_agent_status_propagates_agent_not_found(self, monkeypatch):
+        from cursor_sdk import AgentNotFoundError
+
+        monkeypatch.setattr(
+            "app.cursor_client.Agent.get_run",
+            MagicMock(side_effect=AgentNotFoundError("gone", code="not_found", status=404)),
+        )
+        client = CursorClient(api_key="crsr_test")
+        with pytest.raises(AgentNotFoundError):
+            await client.get_agent_status("bc-missing", "run-1")
+
+    @pytest.mark.asyncio
     async def test_send_follow_up(self, monkeypatch):
         fake_run = SimpleNamespace(
             id="run-2",
