@@ -98,19 +98,36 @@ class GitHubClient:
             return False
 
     async def list_issue_comments(
-        self, repository: str, issue_number: int, *, per_page: int = 100
+        self,
+        repository: str,
+        issue_number: int,
+        *,
+        per_page: int = 100,
+        max_pages: int = 20,
+        newest_first: bool = True,
     ) -> list[dict]:
-        """List comments on an issue or pull request (same GitHub issues API)."""
+        """List comments on an issue or pull request (same GitHub issues API).
+
+        GitHub returns comments oldest-first by default (ascending id). Forge
+        callers need *recent* ``bugbot run`` triggers for idempotency and
+        Bugbot duration anchoring, so we default to ``created``/``desc``.
+        """
         if not self.token:
             return []
         comments: list[dict] = []
         page = 1
+        params: dict = {
+            "per_page": per_page,
+            "sort": "created",
+            "direction": "desc" if newest_first else "asc",
+        }
         async with httpx.AsyncClient(timeout=20) as client:
-            while page <= 5:
+            while page <= max_pages:
+                params["page"] = page
                 resp = await client.get(
                     f"{self.api_url}/repos/{repository}/issues/{issue_number}/comments",
                     headers=self._headers(),
-                    params={"per_page": per_page, "page": page},
+                    params=params,
                 )
                 resp.raise_for_status()
                 batch = resp.json() or []
@@ -120,12 +137,22 @@ class GitHubClient:
                 page += 1
         return comments
 
+    @staticmethod
+    def _is_bugbot_run_comment(body: str | None) -> bool:
+        text = (body or "").strip().lower()
+        return text == "bugbot run" or text.startswith("bugbot run")
+
     async def request_bugbot_review(self, repository: str, pr_number: int) -> bool:
         """Ask Cursor Bugbot to review a PR by commenting ``bugbot run`` (idempotent)."""
         if not get_settings().bugbot_trigger_on_pr:
             return False
+        # Newest-first listing so a recent ``bugbot run`` is not hidden behind
+        # hundreds of older discussion comments (oldest-first + page cap used
+        # to miss it and spam duplicate triggers on busy PRs).
         try:
-            existing = await self.list_issue_comments(repository, pr_number)
+            existing = await self.list_issue_comments(
+                repository, pr_number, newest_first=True, max_pages=20
+            )
         except httpx.HTTPError as exc:
             log_event(
                 logger,
@@ -137,8 +164,7 @@ class GitHubClient:
             )
             return False
         for comment in existing:
-            body = (comment.get("body") or "").strip().lower()
-            if body == "bugbot run" or body.startswith("bugbot run"):
+            if self._is_bugbot_run_comment(comment.get("body")):
                 log_event(
                     logger,
                     logging.INFO,
