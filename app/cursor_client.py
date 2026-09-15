@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -446,11 +447,55 @@ class CursorClient:
             return result.strip()
         return None
 
+    def _resolve_follow_up_run_id(self, agent_id: str, run: Any) -> str | None:
+        """Return a usable follow-up run id, or None if it cannot be resolved.
+
+        ``cursor-sdk`` ``Run`` defaults ``id`` to ``""`` and ``_prime_stream``
+        only applies the first stream event. Early events (unknown / done /
+        assistant with empty ``runId``) leave ``run.id`` falsy even though
+        ``Send`` succeeded. Drain briefly, then fall back to ``list_runs``.
+        """
+        run_id = (getattr(run, "id", None) or "").strip()
+        if run_id:
+            return run_id
+
+        deadline = time.monotonic() + 2.0
+        events = getattr(run, "events", None)
+        if callable(events):
+            try:
+                for _ in events():
+                    run_id = (getattr(run, "id", None) or "").strip()
+                    if run_id:
+                        return run_id
+                    if time.monotonic() >= deadline:
+                        break
+            except Exception as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "cursor.follow_up_run_id_drain_failed",
+                    agent_id=agent_id,
+                    error=str(exc),
+                )
+
+        try:
+            latest = self._latest_run_sync(agent_id)
+        except Exception as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                "cursor.follow_up_run_id_list_failed",
+                agent_id=agent_id,
+                error=str(exc),
+            )
+            return None
+        return (getattr(latest, "id", None) or "").strip() or None
+
     def _follow_up_sync(self, agent_id: str, prompt: str) -> dict:
         agent = Agent.resume(agent_id, AgentOptions(api_key=self.api_key))
         try:
             run = agent.send(prompt)
-            run_id = run.id
+            run_id = self._resolve_follow_up_run_id(agent_id, run)
             log_event(
                 logger,
                 logging.INFO,
