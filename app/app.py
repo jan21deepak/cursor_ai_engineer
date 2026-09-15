@@ -888,13 +888,18 @@ async def follow_up_task(task_id: int, payload: FollowUpRequest):
             content={"detail": f"follow-up failed: {exc}"},
         )
 
+    # Never keep a prior FINISHED run id when follow-up did not return a new
+    # one — poll_once would re-complete from the stale run and drop tracking
+    # of the live follow-up. Falsy run_id → None so the worker uses list_runs.
+    new_run_id = result.get("run_id") or None
     with db_session() as session:
         db_task = session.get(Task, task_id)
         if db_task is not None:
-            if result.get("run_id"):
-                db_task.cursor_run_id = result["run_id"]
+            db_task.cursor_run_id = new_run_id
             db_task.status = TaskStatus.RUNNING
             db_task.error = None
+            db_task.completed_at = None
+            db_task.duration_seconds = None
 
     log_event(
         logger,
@@ -902,9 +907,9 @@ async def follow_up_task(task_id: int, payload: FollowUpRequest):
         "task.follow_up",
         task_id=task_id,
         agent_id=agent_id,
-        run_id=result.get("run_id"),
+        run_id=new_run_id,
     )
-    return {"detail": "accepted", "task_id": task_id, **result}
+    return {"detail": "accepted", "task_id": task_id, **result, "run_id": new_run_id}
 
 
 @app.get("/dashboard", response_class=HTMLResponse)

@@ -343,6 +343,72 @@ class TestClientSdk:
         fake_agent.send.assert_called_once()
         fake_agent.close.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_send_follow_up_drains_empty_run_id(self, monkeypatch):
+        """SDK may leave Run.id empty after priming; drain until id appears."""
+        events = iter([object(), object()])
+
+        class PrimedEmptyRun:
+            def __init__(self):
+                self.id = ""
+                self.agent_id = "bc-abc"
+                self.status = "running"
+                self.result = ""
+                self.duration_ms = 0
+                self.git = None
+                self.created_at = None
+                self._n = 0
+
+            def events(self):
+                for _ in events:
+                    self._n += 1
+                    if self._n >= 2:
+                        self.id = "run-drained"
+                    yield _
+
+        fake_agent = MagicMock()
+        fake_agent.agent_id = "bc-abc"
+        fake_agent.send.return_value = PrimedEmptyRun()
+        monkeypatch.setattr(
+            "app.cursor_client.Agent.resume",
+            MagicMock(return_value=fake_agent),
+        )
+        client = CursorClient(api_key="crsr_test")
+        result = await client.send_follow_up("bc-abc", "Fix CI")
+        assert result["run_id"] == "run-drained"
+
+    @pytest.mark.asyncio
+    async def test_send_follow_up_falls_back_to_list_runs(self, monkeypatch):
+        """If stream never yields a run id, use latest list_runs item."""
+        empty_run = SimpleNamespace(
+            id="",
+            agent_id="bc-abc",
+            status="running",
+            result="",
+            duration_ms=0,
+            git=None,
+            created_at=None,
+            events=lambda: iter(()),
+        )
+        fake_agent = MagicMock()
+        fake_agent.agent_id = "bc-abc"
+        fake_agent.send.return_value = empty_run
+        monkeypatch.setattr(
+            "app.cursor_client.Agent.resume",
+            MagicMock(return_value=fake_agent),
+        )
+        monkeypatch.setattr(
+            "app.cursor_client.Agent.list_runs",
+            MagicMock(
+                return_value=SimpleNamespace(
+                    items=[SimpleNamespace(id="run-listed", status="running")]
+                )
+            ),
+        )
+        client = CursorClient(api_key="crsr_test")
+        result = await client.send_follow_up("bc-abc", "Fix CI")
+        assert result["run_id"] == "run-listed"
+
     def test_configured(self):
         assert not CursorClient(api_key="").configured
         assert CursorClient(api_key="k").configured
